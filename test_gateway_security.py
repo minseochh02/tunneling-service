@@ -9,6 +9,7 @@ from fedex_labels import _sanitize_label_id, load_label_pdf, save_label_pdf
 from gateway_security import (
     constant_time_equals,
     extract_trusted_client_ip,
+    is_mobile_device_signed_ingest_path,
     is_valid_tunnel_identifier,
     lookup_mcp_server_by_key_or_name,
     safe_xml_fromstring,
@@ -168,6 +169,13 @@ class GatewaySecurityTests(unittest.TestCase):
         self.assertTrue(constant_time_equals("abc", "abc"))
         self.assertFalse(constant_time_equals("abc", "def"))
         self.assertFalse(constant_time_equals("abc", None))
+
+    def test_mobile_device_signed_ingest_paths(self):
+        self.assertTrue(is_mobile_device_signed_ingest_path("mobile/kakao-outbound/register-bridge"))
+        self.assertTrue(is_mobile_device_signed_ingest_path("mobile/kakao-outbound"))
+        self.assertTrue(is_mobile_device_signed_ingest_path("mobile/sms-ingest"))
+        self.assertFalse(is_mobile_device_signed_ingest_path("mobile/inbox"))
+        self.assertFalse(is_mobile_device_signed_ingest_path("gmail/tools/call"))
 
 
 if __name__ == "__main__":

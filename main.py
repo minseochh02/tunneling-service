@@ -43,6 +43,7 @@ from supabase_auth_config import update_auth_redirect_allowlist
 from gateway_security import (
     constant_time_equals,
     extract_trusted_client_ip,
+    is_mobile_device_signed_ingest_path,
     is_valid_tunnel_identifier,
     lookup_mcp_server_by_key_or_name,
     sanitize_tunnel_identifier,
@@ -52,7 +53,7 @@ from gateway_security import (
 load_dotenv()
 
 # Bump when changing WS close logging (grep Render logs for this string to verify deploy).
-TUNNEL_WS_LOG_BUILD = "2026-11-16-device-deny-v1"
+TUNNEL_WS_LOG_BUILD = "2026-11-30-mobile-ingest-passthrough-v1"
 _uvicorn_log = logging.getLogger("uvicorn.error")
 
 
@@ -3653,7 +3654,11 @@ async def _handle_tunnel_request(
     is_visitor_oauth_callback = (
         path == "visitor-auth/callback" or path.startswith("visitor-auth/callback/")
     )
-    skip_tunnel_auth = path in PUBLIC_PATHS or is_visitor_oauth_callback
+    skip_tunnel_auth = (
+        path in PUBLIC_PATHS
+        or is_visitor_oauth_callback
+        or is_mobile_device_signed_ingest_path(path)
+    )
     if is_public_tunnel:
         target = f"project '{request_project}'" if request_project else "tunnel"
         print(f"🌍 Public {target}: {tunnel_id} — skipping auth")

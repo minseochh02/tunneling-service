@@ -377,3 +377,18 @@ def extract_trusted_client_ip(headers: Any, client_host: str | None = None) -> s
     if client_host:
         return client_host
     return "unknown"
+
+
+# EGDesk Mobile SMS / Kakao ingest — ECDSA on the desktop MCP handler, not tunnel OAuth/API key.
+MOBILE_DEVICE_SIGNED_INGEST_PATHS = frozenset(
+    {
+        "mobile/sms-ingest",
+        "mobile/kakao-outbound",
+        "mobile/kakao-outbound/register-bridge",
+    }
+)
+
+
+def is_mobile_device_signed_ingest_path(path: str) -> bool:
+    normalized = (path or "").strip().strip("/")
+    return normalized in MOBILE_DEVICE_SIGNED_INGEST_PATHS
