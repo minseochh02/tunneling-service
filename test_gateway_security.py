@@ -10,6 +10,7 @@ from gateway_security import (
     constant_time_equals,
     extract_trusted_client_ip,
     is_mobile_device_signed_ingest_path,
+    normalize_mobile_ingest_tunnel_path,
     is_valid_tunnel_identifier,
     lookup_mcp_server_by_key_or_name,
     safe_xml_fromstring,
@@ -174,6 +175,17 @@ class GatewaySecurityTests(unittest.TestCase):
         self.assertTrue(is_mobile_device_signed_ingest_path("mobile/kakao-outbound/register-bridge"))
         self.assertTrue(is_mobile_device_signed_ingest_path("mobile/kakao-outbound"))
         self.assertTrue(is_mobile_device_signed_ingest_path("mobile/sms-ingest"))
+        self.assertTrue(
+            is_mobile_device_signed_ingest_path(
+                "mobile/kakao-outbound,/kakao-outbound/register-bridge"
+            )
+        )
+        self.assertEqual(
+            normalize_mobile_ingest_tunnel_path(
+                "mobile/kakao-outbound,/kakao-outbound/register-bridge"
+            ),
+            "mobile/kakao-outbound/register-bridge",
+        )
         self.assertFalse(is_mobile_device_signed_ingest_path("mobile/inbox"))
         self.assertFalse(is_mobile_device_signed_ingest_path("gmail/tools/call"))
 

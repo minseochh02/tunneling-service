@@ -44,6 +44,7 @@ from gateway_security import (
     constant_time_equals,
     extract_trusted_client_ip,
     is_mobile_device_signed_ingest_path,
+    normalize_mobile_ingest_tunnel_path,
     is_valid_tunnel_identifier,
     lookup_mcp_server_by_key_or_name,
     sanitize_tunnel_identifier,
@@ -53,7 +54,7 @@ from gateway_security import (
 load_dotenv()
 
 # Bump when changing WS close logging (grep Render logs for this string to verify deploy).
-TUNNEL_WS_LOG_BUILD = "2026-11-30-mobile-ingest-passthrough-v1"
+TUNNEL_WS_LOG_BUILD = "2026-11-30-mobile-ingest-comma-path-v2"
 _uvicorn_log = logging.getLogger("uvicorn.error")
 
 
@@ -3303,7 +3304,9 @@ async def _handle_tunnel_request(
     This parameter must never be reachable from the public /t/{tunnel_id}/{path}
     route directly (see tunnel_request above) — only from trusted internal callers.
     """
-    
+    if path and "mobile/" in path:
+        path = normalize_mobile_ingest_tunnel_path(path)
+
     # Handle CORS preflight
     if request.method == "OPTIONS":
         return Response(

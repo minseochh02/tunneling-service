@@ -389,6 +389,18 @@ MOBILE_DEVICE_SIGNED_INGEST_PATHS = frozenset(
 )
 
 
-def is_mobile_device_signed_ingest_path(path: str) -> bool:
+def normalize_mobile_ingest_tunnel_path(path: str) -> str:
+    """
+    Repair client URLs like mobile/kakao-outbound,/kakao-outbound/register-bridge
+  (comma before slash; old register-url builder).
+    """
     normalized = (path or "").strip().strip("/")
+    normalized = normalized.replace(",", "")
+    if normalized == "mobile/kakao-outbound/kakao-outbound/register-bridge":
+        return "mobile/kakao-outbound/register-bridge"
+    return normalized
+
+
+def is_mobile_device_signed_ingest_path(path: str) -> bool:
+    normalized = normalize_mobile_ingest_tunnel_path(path)
     return normalized in MOBILE_DEVICE_SIGNED_INGEST_PATHS
