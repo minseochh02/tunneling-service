@@ -49,12 +49,13 @@ from gateway_security import (
     lookup_mcp_server_by_key_or_name,
     sanitize_tunnel_identifier,
 )
+from stream_request import is_stream_request, legacy_path_is_sse
 
 # Load environment variables
 load_dotenv()
 
 # Bump when changing WS close logging (grep Render logs for this string to verify deploy).
-TUNNEL_WS_LOG_BUILD = "2026-11-30-mobile-ingest-comma-path-v2"
+TUNNEL_WS_LOG_BUILD = "2026-12-01-sheetbot-stream-desc-cache-v1"
 _uvicorn_log = logging.getLogger("uvicorn.error")
 
 
@@ -172,6 +173,7 @@ pending_request_tunnels: dict[str, str] = {}  # request_id -> tunnel_id
 # requests can be failed without touching the replacement socket's requests).
 pending_request_sockets: dict[str, WebSocket] = {}
 streaming_requests = {}  # {request_id: asyncio.Queue} for SSE streaming
+streaming_request_tunnels: dict[str, str] = {}  # request_id -> tunnel_id
 
 # Throttle rapid retryable WebSocket connect attempts (legacy clients ignore code fields).
 _tunnel_ws_retry_gate: dict[str, float] = {}
@@ -554,6 +556,29 @@ tunnel_public_flags = {}  # {tunnel_id: {str: bool}}
 # Supabase on every request for user domains like www.example.com.
 domain_route_cache = {}  # {domain: (tunnel_id, timestamp)}
 DOMAIN_ROUTE_CACHE_TTL_SECONDS = 300
+
+TUNNEL_DESC_CACHE_TTL_SECONDS = float(os.getenv("TUNNEL_DESC_CACHE_TTL_SECONDS", "30"))
+_tunnel_desc_cache: dict[str, tuple[float, dict]] = {}  # tunnel_id -> (ts, parsed description)
+
+
+def get_tunnel_description(tunnel_id: str) -> dict:
+    """Cached mcp_servers.description parse — hot path for custom-domain routing."""
+    now = time.time()
+    hit = _tunnel_desc_cache.get(tunnel_id)
+    if hit and now - hit[0] < TUNNEL_DESC_CACHE_TTL_SECONDS:
+        return hit[1]
+    rows = lookup_mcp_server_by_key_or_name(supabase, tunnel_id, "description")
+    desc = parse_description_json(rows[0].get("description")) if rows else {}
+    _tunnel_desc_cache[tunnel_id] = (now, desc)
+    return desc
+
+
+def invalidate_tunnel_description(tunnel_id: str) -> None:
+    _tunnel_desc_cache.pop(tunnel_id, None)
+
+
+async def get_tunnel_description_async(tunnel_id: str) -> dict:
+    return await asyncio.to_thread(get_tunnel_description, tunnel_id)
 PRIMARY_DOMAINS = {
     "tunneling-service.onrender.com",
     "tunneling-service-dev.onrender.com",
@@ -758,24 +783,11 @@ def track_connection_session(
         print(f"⚠️ Failed to update connection session tracking: {e}")
 
 
-async def resolve_domain_to_tunnel(domain: str) -> str | None:
-    """Resolve a configured custom domain to a tunnel/server key."""
-    domain = normalize_host(domain)
-    if not domain or domain in PRIMARY_DOMAINS:
-        return None
-
-    cached = domain_route_cache.get(domain)
-    if cached:
-        tunnel_id, timestamp = cached
-        if time.time() - timestamp < DOMAIN_ROUTE_CACHE_TTL_SECONDS:
-            return tunnel_id
-        domain_route_cache.pop(domain, None)
-
+def _resolve_domain_to_tunnel_uncached(domain: str) -> tuple[str | None, str]:
+    """Blocking Supabase work for custom-domain → tunnel_id (run in a worker thread)."""
     claim_key = fetch_custom_domain_claim_server_key(domain)
     if claim_key:
-        domain_route_cache[domain] = (claim_key, time.time())
-        print(f"🌐 Custom domain resolved via claim: {domain} → tunnel_id='{claim_key}'")
-        return claim_key
+        return claim_key, "claim"
 
     candidates: list[dict] = []
     try:
@@ -804,10 +816,10 @@ async def resolve_domain_to_tunnel(domain: str) -> str | None:
             )
     except Exception as e:
         print(f"❌ Domain lookup failed for {domain}: {e}")
-        return None
+        return None, "error"
 
     if not candidates:
-        return None
+        return None, "none"
 
     def candidate_score(entry: dict) -> tuple:
         tid = entry["tunnel_id"]
@@ -836,12 +848,31 @@ async def resolve_domain_to_tunnel(domain: str) -> str | None:
         )
 
     candidates.sort(key=candidate_score)
-    tunnel_id = candidates[0]["tunnel_id"]
+    return candidates[0]["tunnel_id"], "legacy"
+
+
+async def resolve_domain_to_tunnel(domain: str) -> str | None:
+    """Resolve a configured custom domain to a tunnel/server key."""
+    domain = normalize_host(domain)
+    if not domain or domain in PRIMARY_DOMAINS:
+        return None
+
+    cached = domain_route_cache.get(domain)
+    if cached:
+        tunnel_id, timestamp = cached
+        if time.time() - timestamp < DOMAIN_ROUTE_CACHE_TTL_SECONDS:
+            return tunnel_id
+        domain_route_cache.pop(domain, None)
+
+    tunnel_id, source = await asyncio.to_thread(_resolve_domain_to_tunnel_uncached, domain)
+    if not tunnel_id:
+        return None
+
     domain_route_cache[domain] = (tunnel_id, time.time())
-    print(
-        f"🌐 Custom domain resolved (legacy): {domain} → tunnel_id='{tunnel_id}' "
-        f"({len(candidates)} candidate(s))"
-    )
+    if source == "claim":
+        print(f"🌐 Custom domain resolved via claim: {domain} → tunnel_id='{tunnel_id}'")
+    elif source == "legacy":
+        print(f"🌐 Custom domain resolved (legacy): {domain} → tunnel_id='{tunnel_id}'")
     return tunnel_id
 
 
@@ -1114,11 +1145,9 @@ async def route_custom_domain_request(path: str, request: Request):
     # (in-memory flags may be stale if access mode changed after tunnel connected)
     domain_project_map: dict = {}
     try:
-        rows = lookup_mcp_server_by_key_or_name(supabase, tunnel_id, "description")
-        if rows:
-            desc = parse_description_json(rows[0].get("description"))
-            tunnel_public_flags[tunnel_id] = load_flags_from_description(desc)
-            domain_project_map = desc.get("domain_project_map") or {}
+        desc = await get_tunnel_description_async(tunnel_id)
+        tunnel_public_flags[tunnel_id] = load_flags_from_description(desc)
+        domain_project_map = desc.get("domain_project_map") or {}
     except Exception as e:
         print(f"⚠️ Could not load access flags for {tunnel_id}: {e}")
 
@@ -1442,6 +1471,7 @@ async def register_custom_domains(request: Request):
 
         for domain in domains:
             clear_domain_route_cache(domain)
+        invalidate_tunnel_description(server_key)
 
         # Register all domains (bare + www) with Render for SSL certs
         render_results = []
@@ -1506,6 +1536,7 @@ async def deregister_custom_domains(request: Request):
 
         for domain in domains:
             clear_domain_route_cache(domain)
+        invalidate_tunnel_description(server_key)
 
         render_results = []
         for domain in domains:
@@ -2811,12 +2842,16 @@ async def tunnel_connect(websocket: WebSocket, name: str = None, device_id: str 
         _forget_tunnel_session(websocket)
         released = _release_active_tunnel(tunnel_id, websocket)
 
-        # Clean up any pending streaming requests for this tunnel
-        dead_streams = [req_id for req_id, queue in streaming_requests.items() if req_id.startswith(tunnel_id)]
-        for req_id in dead_streams:
-            streaming_requests[req_id].put_nowait(None)
-            del streaming_requests[req_id]
-        
+        if released:
+            dead_streams = [
+                rid for rid, tid in list(streaming_request_tunnels.items()) if tid == tunnel_id
+            ]
+            for req_id in dead_streams:
+                queue = streaming_requests.pop(req_id, None)
+                streaming_request_tunnels.pop(req_id, None)
+                if queue is not None:
+                    queue.put_nowait(None)
+
         if released:
             fail_pending_requests_for_tunnel(tunnel_id)
             print(f"🧹 Cleaned up tunnel: {tunnel_id}")
@@ -3169,6 +3204,7 @@ async def set_tunnel_access_mode(tunnel_id: str, request: Request):
     target = f"project '{project_name}'" if project_name else "tunnel default"
     mode = "public" if public_access else "private"
     print(f"🔧 Tunnel {tunnel_id} {target} access mode set to {mode}")
+    invalidate_tunnel_description(tunnel_id)
 
     return JSONResponse(content={
         "success": True, "tunnel_id": tunnel_id, "public": public_access,
@@ -3257,6 +3293,7 @@ async def set_tunnel_domain_mapping(tunnel_id: str, request: Request):
         # Clear cache so next request sees the new mapping
         for v in variants:
             clear_domain_route_cache(v)
+        invalidate_tunnel_description(tunnel_id)
 
         print(f"🌐 Updated domain mapping for {tunnel_id}: {domain} -> {project_name}")
         return {"success": True, "domain": domain, "project": project_name}
@@ -3928,22 +3965,20 @@ async def _handle_tunnel_request(
     if should_forward_byo_callback_to_desktop(path, request):
         forwarded_headers["x-egdesk-visitor-client-ip"] = get_client_ip(request)
     try:
-        rows = lookup_mcp_server_by_key_or_name(supabase, tunnel_id, "description")
-        if rows:
-            desc = parse_description_json(rows[0].get("description"))
-            domain_project_map = desc.get("domain_project_map") or {}
-            request_host = request.headers.get(
-                "host", "tunneling-service.onrender.com"
+        desc = await get_tunnel_description_async(tunnel_id)
+        domain_project_map = desc.get("domain_project_map") or {}
+        request_host = request.headers.get(
+            "host", "tunneling-service.onrender.com"
+        )
+        # Per-project canonical only (never tunnel-wide). See inject_canonical_visitor_origin_headers.
+        forwarded_headers.update(
+            inject_canonical_visitor_origin_headers(
+                path=path,
+                request_host=request_host,
+                domain_project_map=domain_project_map,
+                project_override=project_override,
             )
-            # Per-project canonical only (never tunnel-wide). See inject_canonical_visitor_origin_headers.
-            forwarded_headers.update(
-                inject_canonical_visitor_origin_headers(
-                    path=path,
-                    request_host=request_host,
-                    domain_project_map=domain_project_map,
-                    project_override=project_override,
-                )
-            )
+        )
     except Exception as e:
         print(f"⚠️ Could not inject canonical visitor origin headers for {tunnel_id}: {e}")
 
@@ -3967,14 +4002,18 @@ async def _handle_tunnel_request(
     if body_encoding:
         request_data["body_encoding"] = body_encoding
     
-    # Check if this is an SSE request (GET to /sse endpoint)
-    is_sse = request.method == "GET" and ("/sse" in path or path.endswith("/sse"))
-    
+    caps = tunnel_capabilities.get(tunnel_id) or set()
+    if "sse_by_accept" in caps:
+        is_sse = is_stream_request(request.method, path, request.headers)
+    else:
+        is_sse = legacy_path_is_sse(request.method, path)
+
     if is_sse:
         print(f"🔵 Detected SSE request: {request.method} {path}")
         # Handle SSE streaming request
         stream_queue = asyncio.Queue()
         streaming_requests[request_id] = stream_queue
+        streaming_request_tunnels[request_id] = tunnel_id
         
         # Track if client disconnected
         client_disconnected = asyncio.Event()
@@ -4021,9 +4060,8 @@ async def _handle_tunnel_request(
             except Exception as e:
                 print(f"❌ Stream error for {request_id}: {e}")
             finally:
-                # Clean up
-                if request_id in streaming_requests:
-                    del streaming_requests[request_id]
+                streaming_requests.pop(request_id, None)
+                streaming_request_tunnels.pop(request_id, None)
                 print(f"🧹 Cleaned up stream: {request_id}")
         
         return StreamingResponse(
