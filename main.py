@@ -48,6 +48,7 @@ from gateway_security import (
     is_valid_tunnel_identifier,
     lookup_mcp_server_by_key_or_name,
     sanitize_tunnel_identifier,
+    verify_tunnel_connect_challenge_response,
 )
 from stream_request import is_stream_request, legacy_path_is_sse
 
@@ -1258,13 +1259,32 @@ async def route_custom_domain_request(path: str, request: Request):
 async def custom_domain_middleware(request: Request, call_next):
     """Route custom-domain HTTP traffic before explicit service endpoints can shadow it."""
     host = normalize_host(request.headers.get("host"))
+    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    is_loopback = host in ("localhost", "127.0.0.1", "::1", "[::1]")
+    if (
+        not is_loopback
+        and fwd_proto == "http"
+        and os.getenv("TUNNEL_REQUIRE_HTTPS", "1") != "0"
+    ):
+        https_url = str(request.url.replace(scheme="https"))
+        return Response(status_code=301, headers={"Location": https_url})
+
     if host and host not in PRIMARY_DOMAINS:
         path = request.url.path.lstrip("/")
         custom_domain_response = await route_custom_domain_request(path, request)
         if custom_domain_response is not None:
+            if not is_loopback and (fwd_proto == "https" or request.url.scheme == "https"):
+                custom_domain_response.headers.setdefault(
+                    "Strict-Transport-Security", "max-age=63072000; includeSubDomains"
+                )
             return custom_domain_response
 
-    return await call_next(request)
+    response = await call_next(request)
+    if not is_loopback and (fwd_proto == "https" or request.url.scheme == "https"):
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=63072000; includeSubDomains"
+        )
+    return response
 
 
 @app.get("/")
@@ -2520,6 +2540,71 @@ async def tunnel_connect(websocket: WebSocket, name: str = None, device_id: str 
         return
     
     server_data = rows[0]
+
+    # Phase 4: Optional signed challenge-response authentication on `/tunnel/connect`.
+    # Enable strict enforcement via TUNNEL_REQUIRE_WS_CHALLENGE_AUTH=1 once all clients upgrade.
+    if os.getenv("TUNNEL_REQUIRE_WS_CHALLENGE_AUTH", "0") == "1":
+        desc_raw = server_data.get("description")
+        desc_obj: dict = {}
+        if isinstance(desc_raw, dict):
+            desc_obj = desc_raw
+        elif isinstance(desc_raw, str):
+            try:
+                desc_obj = json.loads(desc_raw)
+            except Exception:
+                desc_obj = {}
+        expected_api_key = desc_obj.get("api_key") if isinstance(desc_obj.get("api_key"), str) else None
+        expected_pub_spki = (
+            desc_obj.get("host_public_key_spki")
+            if isinstance(desc_obj.get("host_public_key_spki"), str)
+            else None
+        )
+        challenge_nonce = secrets.token_urlsafe(32)
+        challenge_ts = datetime.now().isoformat()
+        await _ws_send_json(
+            websocket,
+            {
+                "type": "auth_challenge",
+                "nonce": challenge_nonce,
+                "timestamp": challenge_ts,
+            },
+        )
+        try:
+            auth_raw = await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
+            auth_msg = json.loads(auth_raw)
+        except Exception:
+            await _ws_send_json(
+                websocket,
+                _tunnel_ws_error("Tunnel auth challenge timed out or malformed", "auth_challenge_failed", False),
+            )
+            await _reject_handshake(name, "auth_challenge_failed")
+            return
+        ok_auth, auth_method, auth_reason = verify_tunnel_connect_challenge_response(
+            tunnel_name=name,
+            device_id=(device_id or "").strip(),
+            nonce=challenge_nonce,
+            timestamp=challenge_ts,
+            response_payload=auth_msg,
+            expected_api_key=expected_api_key,
+            expected_public_key_spki=expected_pub_spki,
+        )
+        if not ok_auth:
+            await _ws_send_json(
+                websocket,
+                _tunnel_ws_error(
+                    f"Tunnel auth challenge rejected ({auth_reason})",
+                    "auth_challenge_failed",
+                    False,
+                ),
+            )
+            await _reject_handshake(name, f"auth_challenge_failed:{auth_reason}")
+            return
+        _emit_tunnel_ws(
+            "tunnel_ws_auth_challenge_ok name=%s device_id=%s method=%s",
+            name,
+            (device_id or "").strip() or "-",
+            auth_method,
+        )
 
     # Check optional Bearer token or X-Api-Key on the WebSocket handshake
     ws_headers = {

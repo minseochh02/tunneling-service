@@ -404,3 +404,82 @@ def normalize_mobile_ingest_tunnel_path(path: str) -> str:
 def is_mobile_device_signed_ingest_path(path: str) -> bool:
     normalized = normalize_mobile_ingest_tunnel_path(path)
     return normalized in MOBILE_DEVICE_SIGNED_INGEST_PATHS
+
+
+def build_tunnel_connect_challenge_message(
+    tunnel_name: str,
+    device_id: str,
+    nonce: str,
+    timestamp: str,
+) -> str:
+    """Canonical message signed by `TunnelClient` on `/tunnel/connect` (Phase 4)."""
+    return "\n".join(
+        [
+            "egdesk-tunnel-connect:v1",
+            tunnel_name or "",
+            device_id or "",
+            nonce or "",
+            timestamp or "",
+        ]
+    )
+
+
+def verify_tunnel_connect_challenge_response(
+    *,
+    tunnel_name: str,
+    device_id: str,
+    nonce: str,
+    timestamp: str,
+    response_payload: dict[str, Any] | None,
+    expected_api_key: str | None = None,
+    expected_public_key_spki: str | None = None,
+) -> tuple[bool, str, str | None]:
+    """
+    Verify a `/tunnel/connect` `auth_response` frame (Phase 4).
+
+    Supports:
+    1. Ed25519 signature (`signature_b64`) verified against `expected_public_key_spki`
+       when `cryptography` is installed.
+    2. HMAC-SHA256 (`hmac_sha256_b64`) keyed with the tunnel's registered `expected_api_key`.
+    """
+    import base64
+    import hashlib
+    import hmac as hmac_mod
+
+    if not isinstance(response_payload, dict) or response_payload.get("type") != "auth_response":
+        return False, "none", "missing_auth_response"
+    if response_payload.get("nonce") != nonce or response_payload.get("timestamp") != timestamp:
+        return False, "none", "challenge_mismatch"
+
+    canonical = build_tunnel_connect_challenge_message(
+        tunnel_name=tunnel_name,
+        device_id=device_id,
+        nonce=nonce,
+        timestamp=timestamp,
+    ).encode("utf-8")
+
+    sig_b64 = response_payload.get("signature_b64")
+    if isinstance(sig_b64, str) and sig_b64 and expected_public_key_spki:
+        try:
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey  # type: ignore[import-untyped]
+            from cryptography.hazmat.primitives.serialization import load_pem_public_key  # type: ignore[import-untyped]
+
+            pub = load_pem_public_key(expected_public_key_spki.encode("utf-8"))
+            if isinstance(pub, Ed25519PublicKey):
+                pub.verify(base64.b64decode(sig_b64), canonical)
+                return True, "ed25519", None
+        except ImportError:
+            pass
+        except Exception:
+            return False, "ed25519", "invalid_ed25519_signature"
+
+    hmac_b64 = response_payload.get("hmac_sha256_b64")
+    if isinstance(hmac_b64, str) and hmac_b64 and expected_api_key:
+        expected_mac = base64.b64encode(
+            hmac_mod.new(expected_api_key.encode("utf-8"), canonical, hashlib.sha256).digest()
+        ).decode("ascii")
+        if hmac_mod.compare_digest(hmac_b64, expected_mac):
+            return True, "hmac_sha256", None
+        return False, "hmac_sha256", "invalid_hmac_signature"
+
+    return False, "none", "no_verifiable_proof"

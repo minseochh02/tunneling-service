@@ -189,6 +189,58 @@ class GatewaySecurityTests(unittest.TestCase):
         self.assertFalse(is_mobile_device_signed_ingest_path("mobile/inbox"))
         self.assertFalse(is_mobile_device_signed_ingest_path("gmail/tools/call"))
 
+    def test_tunnel_connect_challenge_response_verification(self):
+        import base64
+        import hashlib
+        import hmac
+        from gateway_security import (
+            build_tunnel_connect_challenge_message,
+            verify_tunnel_connect_challenge_response,
+        )
+
+        api_key = "egd_tk_test_secret_key_12345"
+        canonical = build_tunnel_connect_challenge_message(
+            tunnel_name="vicky-cha4",
+            device_id="dev-abc",
+            nonce="nonce-xyz",
+            timestamp="2026-12-06T12:00:00Z",
+        ).encode("utf-8")
+        mac_b64 = base64.b64encode(hmac.new(api_key.encode("utf-8"), canonical, hashlib.sha256).digest()).decode("ascii")
+
+        ok, method, reason = verify_tunnel_connect_challenge_response(
+            tunnel_name="vicky-cha4",
+            device_id="dev-abc",
+            nonce="nonce-xyz",
+            timestamp="2026-12-06T12:00:00Z",
+            response_payload={
+                "type": "auth_response",
+                "nonce": "nonce-xyz",
+                "timestamp": "2026-12-06T12:00:00Z",
+                "hmac_sha256_b64": mac_b64,
+            },
+            expected_api_key=api_key,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(method, "hmac_sha256")
+        self.assertIsNone(reason)
+
+        # Wrong tunnel name or nonce must fail
+        bad_ok, _, bad_reason = verify_tunnel_connect_challenge_response(
+            tunnel_name="other-tunnel",
+            device_id="dev-abc",
+            nonce="nonce-xyz",
+            timestamp="2026-12-06T12:00:00Z",
+            response_payload={
+                "type": "auth_response",
+                "nonce": "nonce-xyz",
+                "timestamp": "2026-12-06T12:00:00Z",
+                "hmac_sha256_b64": mac_b64,
+            },
+            expected_api_key=api_key,
+        )
+        self.assertFalse(bad_ok)
+        self.assertEqual(bad_reason, "invalid_hmac_signature")
+
 
 if __name__ == "__main__":
     unittest.main()
