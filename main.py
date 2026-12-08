@@ -51,12 +51,24 @@ from gateway_security import (
     verify_tunnel_connect_challenge_response,
 )
 from stream_request import is_stream_request, legacy_path_is_sse
+from tunnel_bandwidth import (
+    BandwidthTracker,
+    TunnelGZipMiddleware,
+    decode_egb1_frame,
+    decode_tunnel_body_bytes,
+    encode_egb1_frame,
+    encode_gzip_base64_body,
+    strip_edge_request_headers,
+)
 
 # Load environment variables
 load_dotenv()
 
 # Bump when changing WS close logging (grep Render logs for this string to verify deploy).
-TUNNEL_WS_LOG_BUILD = "2026-12-01-sheetbot-stream-desc-cache-v1"
+TUNNEL_WS_LOG_BUILD = "2026-12-08-bandwidth-gzip-egb1-v1"
+TUNNEL_HEARTBEAT_INTERVAL_SECONDS = max(
+    15.0, float(os.getenv("TUNNEL_HEARTBEAT_INTERVAL_SECONDS", "45"))
+)
 _uvicorn_log = logging.getLogger("uvicorn.error")
 
 
@@ -163,6 +175,14 @@ app.add_middleware(
     allow_methods=["*"],  # Allow all methods (GET, POST, PUT, DELETE, etc.)
     allow_headers=["*"],  # Allow all headers including Authorization
     expose_headers=["Set-Cookie"],  # Allow browser to see Set-Cookie header
+)
+
+# Compress HTTP responses (HTML/JS/CSS/JSON) while keeping SSE/streaming & binary untouched.
+bandwidth_tracker = BandwidthTracker(log_fn=_emit_tunnel_ws)
+app.add_middleware(
+    TunnelGZipMiddleware,
+    minimum_size=1024,
+    tracker=bandwidth_tracker,
 )
 
 # Store active tunnel connections
@@ -328,15 +348,13 @@ def _sanitize_tunnel_response_headers(
     return out
 
 
-def _decode_tunnel_response_body(body: str | None, body_encoding: str | None) -> bytes:
-    """Decode desktop client WS response body (UTF-8 string or base64)."""
-    if not body:
-        return b""
-    if (body_encoding or "").lower() == "base64":
-        import base64
-
-        return base64.b64decode(body)
-    return body.encode("utf-8")
+def _decode_tunnel_response_body(
+    body: str | None,
+    body_encoding: str | None,
+    raw_body_bytes: bytes | None = None,
+) -> bytes:
+    """Decode desktop client WS response body (EGB1 binary, gzip+base64, base64, or UTF-8)."""
+    return decode_tunnel_body_bytes(body, body_encoding, raw_body_bytes=raw_body_bytes)
 
 
 def _encode_tunnel_request_body(
@@ -345,8 +363,8 @@ def _encode_tunnel_request_body(
     tunnel_id: str,
 ) -> tuple[str | None, str | None]:
     """
-    Encode a request body for the WS JSON frame.
-    Returns (body_str, body_encoding) where body_encoding is 'base64' or None (legacy UTF-8).
+    Encode a request body for a JSON WS frame (fallback when binary framing isn't used).
+    Returns (body_str, body_encoding) where body_encoding is 'gzip+base64', 'base64', or None.
     """
     if not raw:
         return None, None
@@ -354,6 +372,11 @@ def _encode_tunnel_request_body(
     import base64
 
     caps = tunnel_capabilities.get(tunnel_id) or set()
+    if "body_gzip" in caps:
+        gz = encode_gzip_base64_body(raw, content_type)
+        if gz is not None:
+            return gz
+
     ct = (content_type or "").lower()
     is_textish = (
         ct.startswith("application/json")
@@ -383,6 +406,51 @@ def _encode_tunnel_request_body(
             return base64.b64encode(raw).decode("ascii"), "base64"
         # Legacy clients: lossy decode so something still arrives (may corrupt binary).
         return raw.decode("utf-8", errors="replace"), None
+
+
+async def _send_tunnel_request_frame(
+    websocket: WebSocket,
+    *,
+    tunnel_id: str,
+    request_meta: dict,
+    raw_body: bytes,
+    content_type: str,
+) -> tuple[int, str]:
+    """
+    Send an inbound HTTP request over the tunnel WebSocket using the most
+    bandwidth-efficient encoding supported by the connected desktop client.
+    Returns (wire_bytes, encoding_label).
+    """
+    caps = tunnel_capabilities.get(tunnel_id) or set()
+    if raw_body and "ws_binary_frame" in caps:
+        frame, body_enc = encode_egb1_frame(request_meta, raw_body, content_type)
+        await websocket.send_bytes(frame)
+        enc_label = f"egb1:{body_enc}"
+        wire_bytes = len(frame)
+    else:
+        body_str, body_encoding = _encode_tunnel_request_body(
+            raw_body,
+            content_type,
+            tunnel_id,
+        )
+        payload = dict(request_meta)
+        payload["body"] = body_str
+        if body_encoding:
+            payload["body_encoding"] = body_encoding
+        text = json.dumps(payload, separators=(",", ":"))
+        await websocket.send_text(text)
+        enc_label = body_encoding or "utf8"
+        wire_bytes = len(text.encode("utf-8"))
+
+    bandwidth_tracker.record_ws_egress(
+        tunnel_id=tunnel_id,
+        method=str(request_meta.get("method") or "GET"),
+        path=str(request_meta.get("path") or "/"),
+        raw_bytes=len(raw_body),
+        wire_bytes=wire_bytes,
+        encoding=enc_label,
+    )
+    return wire_bytes, enc_label
 
 
 def _ensure_active_tunnel(tunnel_id: str, websocket: WebSocket) -> None:
@@ -505,8 +573,8 @@ def _session_replaced(tunnel_id: str, websocket: WebSocket, takeover: asyncio.Ev
 async def _receive_until_takeover(
     websocket: WebSocket, takeover: asyncio.Event
 ) -> tuple[dict | None, str | None, tuple[int | None, str | None] | None]:
-    """Wait for JSON or takeover. Third value is (close_code, close_reason) when the client drops."""
-    receive_task = asyncio.create_task(websocket.receive_json())
+    """Wait for JSON text or EGB1 binary frame, or takeover. Third value is (close_code, close_reason)."""
+    receive_task = asyncio.create_task(websocket.receive())
     takeover_task = asyncio.create_task(takeover.wait())
     done, pending = await asyncio.wait(
         {receive_task, takeover_task},
@@ -525,8 +593,23 @@ async def _receive_until_takeover(
         return None, "replaced", None
 
     try:
-        return receive_task.result(), None, None
-    except json.JSONDecodeError as exc:
+        raw_msg = receive_task.result()
+        msg_type = raw_msg.get("type")
+        if msg_type == "websocket.disconnect":
+            code = raw_msg.get("code")
+            reason = raw_msg.get("reason") or ""
+            _emit_tunnel_ws(
+                "tunnel_ws_client_disconnect %s",
+                _format_ws_close(code, reason, initiator="client"),
+            )
+            return None, "disconnected", (code, reason)
+        if raw_msg.get("bytes") is not None:
+            return decode_egb1_frame(raw_msg["bytes"]), None, None
+        text = raw_msg.get("text")
+        if text is not None:
+            return json.loads(text), None, None
+        return None, "invalid_json:empty_frame", None
+    except (json.JSONDecodeError, ValueError) as exc:
         return None, f"invalid_json:{exc}", None
     except WebSocketDisconnect as exc:
         _emit_tunnel_ws(
@@ -2780,7 +2863,8 @@ async def tunnel_connect(websocket: WebSocket, name: str = None, device_id: str 
         sent = await _ws_send_json(websocket, {
             "type": "connected",
             "tunnel_id": tunnel_id,
-            "public_url": f"https://tunneling-service.onrender.com/t/{tunnel_id}/"
+            "public_url": f"https://tunneling-service.onrender.com/t/{tunnel_id}/",
+            "capabilities": ["body_gzip", "ws_binary_frame"],
         })
         if not sent:
             _remember_ws_close(None, None, initiator="client", phase="pre_connected_ack")
@@ -2790,7 +2874,7 @@ async def tunnel_connect(websocket: WebSocket, name: str = None, device_id: str 
             """Send periodic pings to detect connection health"""
             try:
                 while True:
-                    await asyncio.sleep(20)  # Ping every 20 seconds (reduced from 30s)
+                    await asyncio.sleep(TUNNEL_HEARTBEAT_INTERVAL_SECONDS)
                     if _session_replaced(tunnel_id, websocket, takeover):
                         break
                     try:
@@ -2844,7 +2928,12 @@ async def tunnel_connect(websocket: WebSocket, name: str = None, device_id: str 
 
             if data["type"] == "response":
                 request_id = data["request_id"]
-                print(f"📥 Received response for request {request_id}: status {data.get('status_code')}, body size: {len(data.get('body', ''))} bytes")
+                resp_len = (
+                    len(data["_raw_body_bytes"])
+                    if data.get("_raw_body_bytes") is not None
+                    else len(data.get("body") or "")
+                )
+                print(f"📥 Received response for request {request_id}: status {data.get('status_code')}, body size: {resp_len} bytes")
                 if request_id in pending_requests:
                     # Resolve the pending request with response
                     print(f"✅ Resolving pending request {request_id}")
@@ -4045,7 +4134,7 @@ async def _handle_tunnel_request(
     # like Next.js don't reject the request due to host/origin mismatch.
     # The tunnel client's httpx will override the `host` header to localhost,
     # but x-forwarded-host takes precedence for origin validation checks.
-    forwarded_headers = dict(request.headers)
+    forwarded_headers = strip_edge_request_headers(dict(request.headers))
     forwarded_headers["x-forwarded-host"] = request.headers.get("host", "tunneling-service.onrender.com")
     if should_forward_byo_callback_to_desktop(path, request):
         forwarded_headers["x-egdesk-visitor-client-ip"] = get_client_ip(request)
@@ -4067,26 +4156,19 @@ async def _handle_tunnel_request(
     except Exception as e:
         print(f"⚠️ Could not inject canonical visitor origin headers for {tunnel_id}: {e}")
 
-    body_str, body_encoding = _encode_tunnel_request_body(
-        body or b"",
-        request.headers.get("content-type", ""),
-        tunnel_id,
-    )
-
-    request_data = {
+    raw_request_body = body or b""
+    request_content_type = request.headers.get("content-type", "")
+    request_meta = {
         "type": "request",
         "request_id": request_id,
         "method": request.method,
         "path": full_path,
         "headers": forwarded_headers,
         "query_params": dict(request.query_params),
-        "body": body_str,
         "tunnel_id": tunnel_id,  # Include tunnel_id for base path construction
         "gateway_received_at_ms": int(t0 * 1000),
     }
-    if body_encoding:
-        request_data["body_encoding"] = body_encoding
-    
+
     caps = tunnel_capabilities.get(tunnel_id) or set()
     if "sse_by_accept" in caps:
         is_sse = is_stream_request(request.method, path, request.headers)
@@ -4106,7 +4188,13 @@ async def _handle_tunnel_request(
         async def stream_generator():
             try:
                 # Send request to client
-                await websocket.send_json(request_data)
+                await _send_tunnel_request_frame(
+                    websocket,
+                    tunnel_id=tunnel_id,
+                    request_meta=request_meta,
+                    raw_body=raw_request_body,
+                    content_type=request_content_type,
+                )
                 print(f"📡 SSE stream started: {request_id}")
                 
                 # Stream responses as they come (indefinitely until client disconnects)
@@ -4167,13 +4255,19 @@ async def _handle_tunnel_request(
         pending_request_sockets[request_id] = websocket
 
         try:
-            # Send request to client through WebSocket
+            # Send request to client through WebSocket (EGB1 binary/gzip when supported)
+            wire_bytes, enc_label = await _send_tunnel_request_frame(
+                websocket,
+                tunnel_id=tunnel_id,
+                request_meta=request_meta,
+                raw_body=raw_request_body,
+                content_type=request_content_type,
+            )
             print(
-                f"📤 [tunnel-req {request_id}] gateway_send_json "
-                f"body_bytes={body_bytes} encoding={body_encoding or 'utf8'} "
+                f"📤 [tunnel-req {request_id}] gateway_send "
+                f"body_bytes={body_bytes} wire_bytes={wire_bytes} encoding={enc_label} "
                 f"elapsed_ms={int((time.time() - t0) * 1000)}"
             )
-            await websocket.send_json(request_data)
             if TUNNEL_REQUEST_TIMEOUT_ENABLED:
                 print(
                     f"⏳ [tunnel-req {request_id}] waiting "
@@ -4214,7 +4308,11 @@ async def _handle_tunnel_request(
                     },
                 )
 
-            resp_body_len = len(response_data.get("body") or "")
+            resp_body_len = (
+                len(response_data["_raw_body_bytes"])
+                if response_data.get("_raw_body_bytes") is not None
+                else len(response_data.get("body") or "")
+            )
             print(
                 f"✅ [tunnel-req {request_id}] gateway_response_sent "
                 f"status={response_data.get('status_code')} resp_bytes={resp_body_len} "
@@ -4229,6 +4327,7 @@ async def _handle_tunnel_request(
             response_bytes = _decode_tunnel_response_body(
                 response_data.get("body"),
                 response_data.get("body_encoding"),
+                raw_body_bytes=response_data.get("_raw_body_bytes"),
             )
             if request.method.upper() == "HEAD":
                 response_bytes = b""
