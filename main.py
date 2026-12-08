@@ -438,7 +438,7 @@ async def _send_tunnel_request_frame(
             payload["body"] = body_str
         if body_encoding:
             payload["body_encoding"] = body_encoding
-        text = json.dumps(payload, separators=(",", ":"))
+        text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
         await websocket.send_text(text)
         enc_label = body_encoding or "utf8"
         wire_bytes = len(text.encode("utf-8"))

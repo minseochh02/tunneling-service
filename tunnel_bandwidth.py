@@ -184,7 +184,7 @@ def encode_egb1_frame(
     header_dict = dict(meta)
     header_dict.pop("body", None)
     header_dict["body_encoding"] = body_encoding
-    header_bytes = json.dumps(header_dict, separators=(",", ":")).encode("utf-8")
+    header_bytes = json.dumps(header_dict, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     frame = (
         EGB1_MAGIC
         + EGB1_HEADER_STRUCT.pack(len(header_bytes))
