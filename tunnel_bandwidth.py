@@ -58,24 +58,54 @@ _INCOMPRESSIBLE_MIME_EXACT = frozenset(
     }
 )
 
-# Noisy edge/CDN/browser-hint headers not needed by local EGDesk / Next.js apps
+# Noisy edge/CDN/hop-by-hop/client-hint headers not needed by local EGDesk / Next.js apps
 STRIP_EDGE_REQUEST_HEADERS = frozenset(
     {
+        # Hop-by-hop headers (desktop tunnel-http-forward.ts strips these anyway)
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "expect",
+        # Cloudflare / Render / AWS edge metadata
         "cf-ray",
         "cf-visitor",
         "cf-ipcountry",
         "cf-ew-via",
         "cf-worker",
+        "cf-region",
+        "cf-region-code",
+        "cf-postal-code",
+        "cf-timezone",
         "cdn-loop",
         "render-proxy-ttl",
         "x-render-origin-server",
+        "x-render-routing",
         "x-request-start",
+        "x-request-id",
         "x-amzn-trace-id",
+        "x-forwarded-port",
+        "x-forwarded-scheme",
         "nel",
         "report-to",
         "priority",
+        # Browser client-hint / prefetch noise
         "dnt",
+        "pragma",
         "upgrade-insecure-requests",
+        "sec-purpose",
+        "purpose",
+        "x-purpose",
+        "x-moz",
+        "sec-ch-ua",
+        "sec-ch-ua-mobile",
+        "sec-ch-ua-platform",
+        "sec-ch-ua-full-version",
         "sec-ch-ua-full-version-list",
         "sec-ch-ua-arch",
         "sec-ch-ua-bitness",

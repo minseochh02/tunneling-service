@@ -434,7 +434,8 @@ async def _send_tunnel_request_frame(
             tunnel_id,
         )
         payload = dict(request_meta)
-        payload["body"] = body_str
+        if body_str is not None:
+            payload["body"] = body_str
         if body_encoding:
             payload["body_encoding"] = body_encoding
         text = json.dumps(payload, separators=(",", ":"))
@@ -4158,16 +4159,18 @@ async def _handle_tunnel_request(
 
     raw_request_body = body or b""
     request_content_type = request.headers.get("content-type", "")
+    query_params_dict = dict(request.query_params)
     request_meta = {
         "type": "request",
         "request_id": request_id,
         "method": request.method,
         "path": full_path,
         "headers": forwarded_headers,
-        "query_params": dict(request.query_params),
         "tunnel_id": tunnel_id,  # Include tunnel_id for base path construction
         "gateway_received_at_ms": int(t0 * 1000),
     }
+    if query_params_dict:
+        request_meta["query_params"] = query_params_dict
 
     caps = tunnel_capabilities.get(tunnel_id) or set()
     if "sse_by_accept" in caps:
