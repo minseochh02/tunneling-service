@@ -183,12 +183,17 @@
       };
       dc.addEventListener('message', onMessage);
 
+      var reqHeaders = headers || { Accept: 'text/html,application/xhtml+xml,*/*' };
+      if (tunnelId) {
+        reqHeaders['x-forwarded-host'] = window.location.host;
+      }
       dcSendJson(dc, {
         type: 'request',
         request_id: requestId,
         method: method,
         path: path,
-        headers: headers || { Accept: 'text/html,application/xhtml+xml' },
+        headers: reqHeaders,
+        tunnel_id: tunnelId || undefined,
       });
     });
   }
