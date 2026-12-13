@@ -134,25 +134,27 @@ class TunnelWebRtcGateway:
             return
         signal = _parse_signal(raw_signal)
         if signal is None:
+            print(f"⚠️ tunnel/webrtc ignored unparsable signal tunnel={self.tunnel_id}")
             return
         if signal.get("toDeviceId") != GATEWAY_PEER_ID:
-            logger.debug(
-                "tunnel/webrtc drop signal (toDeviceId) tunnel=%s got=%s",
-                self.tunnel_id,
-                signal.get("toDeviceId"),
+            print(
+                f"⚠️ tunnel/webrtc drop (toDeviceId) tunnel={self.tunnel_id} "
+                f"got={signal.get('toDeviceId')!r} type={signal.get('type')}"
             )
             return
         if signal.get("fromDeviceId") != self.device_id:
-            logger.warning(
-                "tunnel/webrtc drop signal (fromDeviceId) tunnel=%s expected=%s got=%s type=%s",
-                self.tunnel_id,
-                self.device_id,
-                signal.get("fromDeviceId"),
-                signal.get("type"),
+            print(
+                f"⚠️ tunnel/webrtc drop (fromDeviceId) tunnel={self.tunnel_id} "
+                f"expected={self.device_id!r} got={signal.get('fromDeviceId')!r} type={signal.get('type')}"
             )
             return
 
         sig_type = signal["type"]
+        if sig_type in ("offer", "answer", "ice"):
+            print(
+                f"📡 tunnel/webrtc signal {sig_type} tunnel={self.tunnel_id} "
+                f"device={self.device_id} ws_id={self.websocket_id}"
+            )
         if sig_type == "hangup":
             await self.close()
             return
@@ -197,17 +199,14 @@ class TunnelWebRtcGateway:
         }
         ok = await self._send_ws_json(pack_webrtc_signal_envelope(signal))
         if not ok:
-            logger.warning(
-                "tunnel/webrtc failed to send %s on WSS tunnel=%s device=%s",
-                signal.get("type"),
-                self.tunnel_id,
-                self.device_id,
+            print(
+                f"⚠️ tunnel/webrtc failed to send {signal.get('type')} on WSS "
+                f"tunnel={self.tunnel_id} device={self.device_id} ws_id={self.websocket_id}"
             )
         elif signal.get("type") == "answer":
-            logger.info(
-                "tunnel/webrtc sent answer on WSS tunnel=%s device=%s",
-                self.tunnel_id,
-                self.device_id,
+            print(
+                f"✅ tunnel/webrtc sent answer on WSS tunnel={self.tunnel_id} "
+                f"device={self.device_id} ws_id={self.websocket_id}"
             )
 
     async def _handle_offer(self, signal: dict) -> None:
@@ -216,63 +215,68 @@ class TunnelWebRtcGateway:
             return
         sdp_text = sdp.get("sdp")
         if not isinstance(sdp_text, str):
+            print(f"⚠️ tunnel/webrtc offer missing sdp text tunnel={self.tunnel_id}")
             return
 
-        async with self._lock:
-            await self.close()
-            pc = RTCPeerConnection(configuration=ice_configuration())
-            self._pc = pc
+        try:
+            async with self._lock:
+                await self.close()
+                pc = RTCPeerConnection(configuration=ice_configuration())
+                self._pc = pc
 
-            @pc.on("datachannel")
-            def on_datachannel(channel: Any) -> None:
-                self._dc = channel
+                @pc.on("datachannel")
+                def on_datachannel(channel: Any) -> None:
+                    self._dc = channel
 
-                @channel.on("message")
-                def on_message(message: Any) -> None:
-                    if isinstance(message, bytes):
-                        try:
-                            message = message.decode("utf-8")
-                        except Exception:
+                    @channel.on("message")
+                    def on_message(message: Any) -> None:
+                        if isinstance(message, bytes):
+                            try:
+                                message = message.decode("utf-8")
+                            except Exception:
+                                return
+                        if not isinstance(message, str):
                             return
-                    if not isinstance(message, str):
+                        asyncio.create_task(self._on_dc_text(message))
+
+                @pc.on("icecandidate")
+                def on_icecandidate(event: Any) -> None:
+                    if event.candidate is None:
                         return
-                    asyncio.create_task(self._on_dc_text(message))
-
-            @pc.on("icecandidate")
-            def on_icecandidate(event: Any) -> None:
-                if event.candidate is None:
-                    return
-                cand = event.candidate
-                asyncio.create_task(
-                    self._emit_signal(
-                        {
-                            "type": "ice",
-                            "candidate": {
-                                "candidate": cand.candidate,
-                                "sdpMid": cand.sdpMid,
-                                "sdpMLineIndex": cand.sdpMLineIndex,
-                            },
-                        }
+                    cand = event.candidate
+                    asyncio.create_task(
+                        self._emit_signal(
+                            {
+                                "type": "ice",
+                                "candidate": {
+                                    "candidate": cand.candidate,
+                                    "sdpMid": cand.sdpMid,
+                                    "sdpMLineIndex": cand.sdpMLineIndex,
+                                },
+                            }
+                        )
                     )
-                )
 
-            await pc.setRemoteDescription(
-                RTCSessionDescription(sdp=sdp_text, type="offer"),
-            )
-            answer = await pc.createAnswer()
-            await pc.setLocalDescription(answer)
-            local = pc.localDescription
-            if local is None:
-                return
-            await self._emit_signal(
-                {
-                    "type": "answer",
-                    "sdp": {"type": local.type, "sdp": local.sdp},
-                }
-            )
-            for ice in self._pending_ice:
-                await self._add_ice(ice)
-            self._pending_ice.clear()
+                await pc.setRemoteDescription(
+                    RTCSessionDescription(sdp=sdp_text, type="offer"),
+                )
+                answer = await pc.createAnswer()
+                await pc.setLocalDescription(answer)
+                local = pc.localDescription
+                if local is None:
+                    return
+                await self._emit_signal(
+                    {
+                        "type": "answer",
+                        "sdp": {"type": local.type, "sdp": local.sdp},
+                    }
+                )
+                for ice in self._pending_ice:
+                    await self._add_ice(ice)
+                self._pending_ice.clear()
+        except Exception as err:
+            print(f"❌ tunnel/webrtc offer failed tunnel={self.tunnel_id}: {err}")
+            logger.exception("tunnel/webrtc offer failed tunnel=%s", self.tunnel_id)
 
     async def _add_ice(self, candidate: Any) -> None:
         if candidate is None:

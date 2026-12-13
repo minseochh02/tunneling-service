@@ -3065,12 +3065,14 @@ async def tunnel_connect(websocket: WebSocket, name: str = None, device_id: str 
             if data.get("type") == "webrtc_signal":
                 signal = parse_webrtc_signal_payload(data)
                 if signal:
-                    gw = tunnel_webrtc_sessions.get(tunnel_id)
-                    if gw is None:
-                        dev = tunnel_session_meta.get(id(websocket), {}).get("device_id", "-")
-                        gw = await _ensure_tunnel_webrtc_gateway(tunnel_id, websocket, str(dev))
+                    # Always bind to this socket (offers on a new WSS were often handled
+                    # by a stale session left from the replaced connection).
+                    dev = tunnel_session_meta.get(id(websocket), {}).get("device_id", "-")
+                    gw = await _ensure_tunnel_webrtc_gateway(tunnel_id, websocket, str(dev))
                     if gw is not None:
                         await gw.handle_ws_signal(signal)
+                else:
+                    print(f"⚠️ Ignored malformed webrtc_signal for tunnel {tunnel_id}")
                 continue
 
             if data["type"] == "response":
