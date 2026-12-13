@@ -3260,6 +3260,7 @@ def _tunnel_browser_shell_html(
       z-index: 10000;
     }}
     #egdesk-tunnel-error a {{ color: #7eb6ff; }}
+    #egdesk-tunnel-content iframe {{ width: 100%; height: 100vh; border: 0; display: block; }}
   </style>
 </head>
 <body>
@@ -3271,6 +3272,7 @@ def _tunnel_browser_shell_html(
     data-tunnel-prefix="{tunnel_prefix}"></div>
   <div id="egdesk-tunnel-progress" aria-hidden="true"><span></span></div>
   <div id="egdesk-tunnel-error" role="alert"></div>
+  <div id="egdesk-tunnel-content"></div>
   <script src="{protocol_url}" defer></script>
   <script src="{script_url}" defer></script>
 </body>

@@ -240,8 +240,22 @@
         'egdesk_tunnel_dc=1; path=' +
         (tunnelPrefix.endsWith('/') ? tunnelPrefix : tunnelPrefix + '/') +
         '; max-age=86400; SameSite=Lax';
+
+      // Keep this shell alive (WebRTC DC + SW bridge). App loads in iframe via SW-intercepted fetches.
       const target = absoluteTunnelUrl(tunnelPath);
-      window.location.replace(target);
+      let frameHost = document.getElementById('egdesk-tunnel-content');
+      if (!frameHost) {
+        frameHost = document.createElement('div');
+        frameHost.id = 'egdesk-tunnel-content';
+        document.body.appendChild(frameHost);
+      }
+      const iframe = document.createElement('iframe');
+      iframe.title = 'Hosted application';
+      iframe.sandbox = 'allow-scripts allow-same-origin allow-forms allow-popups allow-downloads';
+      iframe.style.cssText = 'width:100%;height:100vh;border:0;display:block';
+      frameHost.innerHTML = '';
+      frameHost.appendChild(iframe);
+      iframe.src = target;
     } catch (err) {
       showError(err && err.message ? err.message : 'Unexpected error');
     }
