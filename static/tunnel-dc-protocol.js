@@ -1,0 +1,218 @@
+/**
+ * EGDesk tunnel DC protocol v2 — multiplexed HTTP over RTCDataChannel.
+ * Shared by the page bridge and service worker (importScripts).
+ */
+(function (root) {
+  var MAGIC = 'ET2';
+  var CHUNK_MIN = 16 * 1024;
+  var CHUNK_MAX = 64 * 1024;
+  var CHUNK_DEFAULT = 32 * 1024;
+  var BUFFERED_LOW_WATER = 256 * 1024;
+  var BUFFERED_HIGH_WATER = 512 * 1024;
+
+  function utf8Encode(str) {
+    return new TextEncoder().encode(str);
+  }
+
+  function utf8Decode(buf) {
+    return new TextDecoder().decode(buf);
+  }
+
+  function writeU16(be, val) {
+    be.setUint16(0, val, false);
+  }
+
+  function packChunkFrame(metaJson, payload) {
+    var meta = utf8Encode(metaJson);
+    if (meta.length > 65535) throw new Error('chunk meta too large');
+    var payLen = payload ? payload.byteLength : 0;
+    var out = new Uint8Array(7 + meta.length + payLen);
+    out[0] = 69;
+    out[1] = 84;
+    out[2] = 50;
+    out[3] = 1;
+    out[4] = 0;
+    var dv = new DataView(out.buffer);
+    writeU16(dv, 5, meta.length);
+    out.set(meta, 7);
+    if (payLen) out.set(new Uint8Array(payload), 7 + meta.length);
+    return out.buffer;
+  }
+
+  function unpackChunkFrame(buf) {
+    var u8 = new Uint8Array(buf);
+    if (u8.length < 7 || u8[0] !== 69 || u8[1] !== 84 || u8[2] !== 50 || u8[3] !== 1) return null;
+    var metaLen = new DataView(buf).getUint16(5, false);
+    if (7 + metaLen > u8.length) return null;
+    var meta = utf8Decode(u8.subarray(7, 7 + metaLen));
+    var payload = u8.subarray(7 + metaLen);
+    return { meta: JSON.parse(meta), payload: payload };
+  }
+
+  function waitDcDrain(dc) {
+    return new Promise(function (resolve) {
+      if (!dc || dc.bufferedAmount <= BUFFERED_LOW_WATER) {
+        resolve();
+        return;
+      }
+      var tick = function () {
+        if (dc.bufferedAmount <= BUFFERED_LOW_WATER) {
+          resolve();
+          return;
+        }
+        if (dc.readyState !== 'open') {
+          resolve();
+          return;
+        }
+        setTimeout(tick, 10);
+      };
+      tick();
+    });
+  }
+
+  function TunnelDcMux(dc) {
+    this.dc = dc;
+    this.pending = Object.create(null);
+    this.inboundReq = Object.create(null);
+    this.chunkSize = CHUNK_DEFAULT;
+  }
+
+  TunnelDcMux.prototype._emitToWaiter = function (id, evt) {
+    var p = this.pending[id];
+    if (!p) return;
+    if (evt.type === 'response_meta') {
+      p.status = evt.status_code;
+      p.headers = evt.headers || {};
+      p.chunks = [];
+      p.bodyLength = evt.body_length || 0;
+    } else if (evt.type === 'response_chunk') {
+      p.chunks.push(evt.payload);
+    } else if (evt.type === 'response_end') {
+      var body = concatChunks(p.chunks);
+      clearTimeout(p.timer);
+      delete this.pending[id];
+      p.resolve({
+        status_code: p.status || 200,
+        headers: p.headers || {},
+        body: body,
+      });
+    } else if (evt.type === 'error') {
+      clearTimeout(p.timer);
+      delete this.pending[id];
+      p.reject(new Error(evt.message || 'tunnel error'));
+    }
+  };
+
+  TunnelDcMux.prototype.handleMessage = function (data) {
+    if (typeof data === 'string') {
+      var msg;
+      try {
+        msg = JSON.parse(data);
+      } catch {
+        return;
+      }
+      if (!msg || msg.v !== 2) return;
+      if (msg.type === 'response_meta' || msg.type === 'response_end' || msg.type === 'error') {
+        this._emitToWaiter(msg.request_id, msg);
+      }
+      return;
+    }
+    if (data instanceof ArrayBuffer) {
+      var unpacked = unpackChunkFrame(data);
+      if (!unpacked) return;
+      var m = unpacked.meta;
+      if (m.dir === 'res') {
+        this._emitToWaiter(m.id, { type: 'response_chunk', payload: unpacked.payload });
+        if (m.fin) this._emitToWaiter(m.id, { type: 'response_end', request_id: m.id });
+      }
+    }
+  };
+
+  function concatChunks(chunks) {
+    var total = 0;
+    for (var i = 0; i < chunks.length; i++) total += chunks[i].byteLength;
+    var out = new Uint8Array(total);
+    var off = 0;
+    for (var j = 0; j < chunks.length; j++) {
+      out.set(new Uint8Array(chunks[j]), off);
+      off += chunks[j].byteLength;
+    }
+    return out;
+  }
+
+  TunnelDcMux.prototype.httpFetch = function (spec) {
+    var self = this;
+    var id = spec.request_id || 'br_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    var dc = this.dc;
+    return new Promise(function (resolve, reject) {
+      var timer = setTimeout(function () {
+        delete self.pending[id];
+        reject(new Error('request timeout'));
+      }, spec.timeoutMs || 300000);
+      self.pending[id] = { resolve: resolve, reject: reject, timer: timer, chunks: [] };
+
+      var meta = {
+        v: 2,
+        type: 'request',
+        request_id: id,
+        method: (spec.method || 'GET').toUpperCase(),
+        path: spec.path,
+        headers: spec.headers || {},
+        tunnel_id: spec.tunnel_id,
+        body_length: spec.body ? spec.body.byteLength : 0,
+      };
+
+      dc.send(JSON.stringify(meta));
+
+      var body = spec.body;
+      if (!body || !body.byteLength) return;
+
+      (async function sendBody() {
+        var u8 = new Uint8Array(body);
+        var seq = 0;
+        for (var off = 0; off < u8.length; off += self.chunkSize) {
+          await waitDcDrain(dc);
+          if (dc.readyState !== 'open') {
+            reject(new Error('dc closed'));
+            return;
+          }
+          var end = Math.min(off + self.chunkSize, u8.length);
+          var slice = u8.subarray(off, end);
+          var fin = end >= u8.length;
+          var chunkMeta = JSON.stringify({
+            id: id,
+            seq: seq++,
+            dir: 'req',
+            fin: fin,
+          });
+          dc.send(packChunkFrame(chunkMeta, slice.buffer));
+        }
+      })().catch(reject);
+    });
+  };
+
+  TunnelDcMux.prototype.attach = function () {
+    var self = this;
+    this._onMessage = function (ev) {
+      self.handleMessage(ev.data);
+    };
+    this.dc.addEventListener('message', this._onMessage);
+  };
+
+  TunnelDcMux.prototype.detach = function () {
+    if (this._onMessage) this.dc.removeEventListener('message', this._onMessage);
+  };
+
+  root.TunnelDcProtocol = {
+    MAGIC: MAGIC,
+    CHUNK_MIN: CHUNK_MIN,
+    CHUNK_MAX: CHUNK_MAX,
+    CHUNK_DEFAULT: CHUNK_DEFAULT,
+    BUFFERED_LOW_WATER: BUFFERED_LOW_WATER,
+    packChunkFrame: packChunkFrame,
+    unpackChunkFrame: unpackChunkFrame,
+    waitDcDrain: waitDcDrain,
+    concatChunks: concatChunks,
+    TunnelDcMux: TunnelDcMux,
+  };
+})(typeof self !== 'undefined' ? self : globalThis);

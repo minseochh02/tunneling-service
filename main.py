@@ -3226,7 +3226,10 @@ def _tunnel_browser_shell_html(
     session_id: str,
 ) -> str:
     bootstrap_url = f"https://{request_host}/t/{tunnel_id}/webrtc-bootstrap?session={session_id}"
+    protocol_url = f"https://{request_host}/static/tunnel-dc-protocol.js"
     script_url = f"https://{request_host}/static/tunnel-browser-client.js"
+    sw_url = f"https://{request_host}/t/{tunnel_id}/egdesk-tunnel-sw.js"
+    tunnel_prefix = f"/t/{tunnel_id}"
     safe_path = tunnel_path if tunnel_path.startswith("/") else f"/{tunnel_path}"
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -3257,23 +3260,26 @@ def _tunnel_browser_shell_html(
       z-index: 10000;
     }}
     #egdesk-tunnel-error a {{ color: #7eb6ff; }}
-    #egdesk-tunnel-content iframe {{ width: 100%; height: 100vh; border: 0; display: block; }}
   </style>
 </head>
 <body>
   <div id="egdesk-tunnel-root"
     data-tunnel-id="{tunnel_id}"
     data-tunnel-path="{safe_path}"
-    data-bootstrap-url="{bootstrap_url}"></div>
+    data-bootstrap-url="{bootstrap_url}"
+    data-sw-url="{sw_url}"
+    data-tunnel-prefix="{tunnel_prefix}"></div>
   <div id="egdesk-tunnel-progress" aria-hidden="true"><span></span></div>
   <div id="egdesk-tunnel-error" role="alert"></div>
-  <div id="egdesk-tunnel-content"></div>
+  <script src="{protocol_url}" defer></script>
   <script src="{script_url}" defer></script>
 </body>
 </html>"""
 
 
 def _should_offer_webrtc_browser_shell(tunnel_id: str, path: str, request: Request) -> bool:
+    if request.cookies.get("egdesk_tunnel_dc") == "1":
+        return False
     if request.query_params.get("egdesk_transport") == "legacy":
         return False
     if request.method != "GET":
@@ -3289,13 +3295,40 @@ def _should_offer_webrtc_browser_shell(tunnel_id: str, path: str, request: Reque
         return False
     if p == "webrtc-bootstrap" or p.startswith("webrtc-bootstrap/"):
         return False
-    # In-tunnel link navigation: use full HTTP proxy (no second WebRTC bootstrap shell).
-    referer = (request.headers.get("referer") or "").lower()
-    host = (request.headers.get("host") or "").lower()
-    tunnel_prefix = f"/t/{tunnel_id.lower()}/"
-    if referer and host and host.split(":")[0] in referer and tunnel_prefix in referer:
-        return False
     return True
+
+
+@app.get("/static/tunnel-dc-protocol.js")
+async def tunnel_dc_protocol_js():
+    import pathlib
+
+    here = pathlib.Path(__file__).resolve().parent
+    js_path = here / "static" / "tunnel-dc-protocol.js"
+    if not js_path.is_file():
+        return JSONResponse(status_code=404, content={"error": "not_found"})
+    return Response(
+        content=js_path.read_text(encoding="utf-8"),
+        media_type="application/javascript",
+        headers={"cache-control": "public, max-age=300"},
+    )
+
+
+@app.get("/t/{tunnel_id}/egdesk-tunnel-sw.js")
+async def tunnel_service_worker_js(tunnel_id: str):
+    import pathlib
+
+    here = pathlib.Path(__file__).resolve().parent
+    js_path = here / "static" / "tunnel-sw.js"
+    if not js_path.is_file():
+        return JSONResponse(status_code=404, content={"error": "not_found"})
+    return Response(
+        content=js_path.read_text(encoding="utf-8"),
+        media_type="application/javascript",
+        headers={
+            "cache-control": "public, max-age=300",
+            "service-worker-allowed": f"/t/{tunnel_id}/",
+        },
+    )
 
 
 @app.get("/static/tunnel-browser-client.js")

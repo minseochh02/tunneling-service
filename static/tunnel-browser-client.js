@@ -1,5 +1,5 @@
 /**
- * EGDesk tunnel browser client — WebRTC DC to provider, signaling via gateway WSS.
+ * EGDesk tunnel browser client — WebRTC DC v2 + service worker HTTP bridge.
  */
 (function () {
   const root = document.getElementById('egdesk-tunnel-root');
@@ -8,10 +8,11 @@
   const tunnelId = root.dataset.tunnelId || '';
   const tunnelPath = root.dataset.tunnelPath || '/';
   const bootstrapUrl = root.dataset.bootstrapUrl || '';
+  const swUrl = root.dataset.swUrl || '';
+  const tunnelPrefix = root.dataset.tunnelPrefix || '';
 
   const progressEl = document.getElementById('egdesk-tunnel-progress');
   const errorEl = document.getElementById('egdesk-tunnel-error');
-  const contentEl = document.getElementById('egdesk-tunnel-content');
 
   function hideProgress() {
     if (progressEl) progressEl.classList.add('egdesk-progress--done');
@@ -32,10 +33,6 @@
         legacyUrl() +
         '">Use standard loading</a>';
     }
-  }
-
-  function randomId() {
-    return Math.random().toString(36).slice(2) + Date.now().toString(36);
   }
 
   async function loadBootstrap() {
@@ -139,112 +136,122 @@
     return { dc };
   }
 
-  function decodeTunnelBody(msg) {
-    var body = msg.body || '';
-    if (!body || msg.body_encoding !== 'base64') {
-      return body;
+  async function registerServiceWorker() {
+    if (!swUrl || !('serviceWorker' in navigator)) {
+      throw new Error('Service workers are required for this tunnel');
     }
-    var bin = atob(body);
-    var bytes = new Uint8Array(bin.length);
-    for (var i = 0; i < bin.length; i++) {
-      bytes[i] = bin.charCodeAt(i);
-    }
-    return new TextDecoder().decode(bytes);
+    const reg = await navigator.serviceWorker.register(swUrl, {
+      scope: tunnelPrefix.endsWith('/') ? tunnelPrefix : tunnelPrefix + '/',
+    });
+    await navigator.serviceWorker.ready;
+    return reg;
   }
 
-  function fetchOverDc(dc, method, path, headers) {
-    const requestId = 'br_' + randomId();
-    return new Promise((resolve, reject) => {
-      const chunks = [];
-      let done = false;
-      const timer = setTimeout(() => {
-        if (!done) reject(new Error('Application request timed out'));
-      }, 300000);
+  function initSwBridge(reg, mux) {
+    const prefix = tunnelPrefix.endsWith('/') ? tunnelPrefix.slice(0, -1) : tunnelPrefix;
 
-      const onMessage = (ev) => {
-        let msg;
-        try {
-          msg = JSON.parse(typeof ev.data === 'string' ? ev.data : '');
-        } catch {
-          return;
-        }
-        if (msg.type === 'response' && msg.request_id === requestId) {
-          clearTimeout(timer);
-          done = true;
-          dc.removeEventListener('message', onMessage);
-          resolve({
-            status_code: msg.status_code,
-            headers: msg.headers || {},
-            body: decodeTunnelBody(msg),
-          });
-        } else if (msg.type === 'stream_end' && msg.request_id === requestId) {
-          clearTimeout(timer);
-          done = true;
-          dc.removeEventListener('message', onMessage);
-          resolve({
-            status_code: msg.status_code || 200,
-            headers: msg.headers || {},
-            body: chunks.join(''),
-          });
-        } else if (msg.type === 'stream_chunk' && msg.request_id === requestId) {
-          if (msg.body) chunks.push(msg.body);
-        }
-      };
-      dc.addEventListener('message', onMessage);
+    function bindWorker(worker) {
+      worker.postMessage({ type: 'egdesk-tunnel-init', tunnelPrefix: prefix });
+    }
 
-      var reqHeaders = headers || { Accept: 'text/html,application/xhtml+xml,*/*' };
-      if (tunnelId) {
-        reqHeaders['x-forwarded-host'] = window.location.host;
-      }
-      dc.send(
-        JSON.stringify({
-          type: 'request',
-          request_id: requestId,
-          method: method,
-          path: path,
-          headers: reqHeaders,
+    if (reg.active) {
+      bindWorker(reg.active);
+    }
+    reg.addEventListener('controllerchange', () => {
+      if (reg.active) bindWorker(reg.active);
+    });
+
+    navigator.serviceWorker.addEventListener('message', async (ev) => {
+      const data = ev.data;
+      if (!data || data.type !== 'egdesk-fetch') return;
+      const port = ev.ports && ev.ports[0];
+      if (!port) return;
+
+      const headers = data.headers || {};
+      headers['x-forwarded-host'] = window.location.host;
+
+      try {
+        const resp = await mux.httpFetch({
+          method: data.method || 'GET',
+          path: data.path || '/',
+          headers: headers,
+          body: data.body ? data.body : undefined,
           tunnel_id: tunnelId || undefined,
-        }),
-      );
+        });
+        const ct =
+          (resp.headers &&
+            (resp.headers['content-type'] || resp.headers['Content-Type'])) ||
+          '';
+        const isText =
+          !ct ||
+          ct.indexOf('text/') === 0 ||
+          ct.indexOf('application/javascript') === 0 ||
+          ct.indexOf('application/json') === 0 ||
+          ct.indexOf('application/xml') === 0;
+        port.postMessage({
+          type: 'egdesk-fetch-response',
+          status: resp.status_code,
+          headers: resp.headers || {},
+          body: isText ? new TextDecoder().decode(resp.body) : resp.body,
+        });
+      } catch (err) {
+        port.postMessage({
+          type: 'egdesk-fetch-error',
+          message: err && err.message ? err.message : String(err),
+        });
+      }
     });
   }
 
-  function renderResponse(resp) {
-    hideProgress();
-    const ct = (resp.headers && (resp.headers['content-type'] || resp.headers['Content-Type'])) || '';
-    var body = resp.body || '';
-    if (resp.status_code >= 400) {
-      if (contentEl) {
-        contentEl.innerHTML =
-          '<div style="padding:2rem;font-family:system-ui,sans-serif">' +
-          '<p>HTTP ' +
-          resp.status_code +
-          '</p><p><a href="' +
-          legacyUrl() +
-          '">Try standard loading</a></p></div>';
-      }
-      return;
+  function absoluteTunnelUrl(pathWithQuery) {
+    if (pathWithQuery.startsWith('http')) return pathWithQuery;
+    const base = tunnelPrefix.endsWith('/') ? tunnelPrefix.slice(0, -1) : tunnelPrefix;
+    const rest = pathWithQuery.startsWith('/') ? pathWithQuery : '/' + pathWithQuery;
+    if (rest === base || rest.startsWith(base + '/')) {
+      return window.location.origin + rest;
     }
-    if (ct.includes('text/html') && contentEl) {
-      const iframe = document.createElement('iframe');
-      iframe.title = 'Hosted application';
-      iframe.sandbox = 'allow-scripts allow-same-origin allow-forms allow-popups';
-      contentEl.innerHTML = '';
-      contentEl.appendChild(iframe);
-      iframe.srcdoc = body;
-    } else if (contentEl) {
-      contentEl.textContent = body;
-    }
+    return window.location.origin + base + rest;
+  }
+
+  async function waitForSwControl(reg) {
+    await navigator.serviceWorker.ready;
+    if (navigator.serviceWorker.controller) return;
+    await new Promise((resolve) => {
+      const onChange = () => {
+        if (navigator.serviceWorker.controller) {
+          navigator.serviceWorker.removeEventListener('controllerchange', onChange);
+          resolve();
+        }
+      };
+      navigator.serviceWorker.addEventListener('controllerchange', onChange);
+      if (reg.active) reg.active.postMessage({ type: 'egdesk-tunnel-init', tunnelPrefix: tunnelPrefix });
+    });
   }
 
   (async function main() {
     try {
+      const Proto = window.TunnelDcProtocol;
+      if (!Proto || !Proto.TunnelDcMux) {
+        throw new Error('Tunnel protocol script failed to load');
+      }
+
       const bootstrap = await loadBootstrap();
+      const reg = await registerServiceWorker();
       const { dc } = await connectWebRtc(bootstrap);
-      const resp = await fetchOverDc(dc, 'GET', tunnelPath, {
-        Accept: 'text/html,application/xhtml+xml,*/*',
-      });
-      renderResponse(resp);
+
+      const mux = new Proto.TunnelDcMux(dc);
+      mux.attach();
+      initSwBridge(reg, mux);
+      await waitForSwControl(reg);
+
+      hideProgress();
+
+      document.cookie =
+        'egdesk_tunnel_dc=1; path=' +
+        (tunnelPrefix.endsWith('/') ? tunnelPrefix : tunnelPrefix + '/') +
+        '; max-age=86400; SameSite=Lax';
+      const target = absoluteTunnelUrl(tunnelPath);
+      window.location.replace(target);
     } catch (err) {
       showError(err && err.message ? err.message : 'Unexpected error');
     }
