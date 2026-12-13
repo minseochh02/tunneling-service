@@ -9,33 +9,12 @@
   const tunnelPath = root.dataset.tunnelPath || '/';
   const bootstrapUrl = root.dataset.bootstrapUrl || '';
 
-  const loaderEl = document.getElementById('egdesk-tunnel-loader');
-  const titleEl = document.getElementById('egdesk-tunnel-title');
-  const statusEl = document.getElementById('egdesk-tunnel-status');
-  const stepsEl = document.getElementById('egdesk-tunnel-steps');
-  const errorActionsEl = document.getElementById('egdesk-tunnel-error-actions');
+  const progressEl = document.getElementById('egdesk-tunnel-progress');
+  const errorEl = document.getElementById('egdesk-tunnel-error');
   const contentEl = document.getElementById('egdesk-tunnel-content');
 
-  const STEP_ORDER = ['bootstrap', 'webrtc', 'fetch'];
-
-  function setStep(activeKey, detail, title) {
-    if (title && titleEl) titleEl.textContent = title;
-    if (statusEl && detail) statusEl.textContent = detail;
-    if (stepsEl) {
-      const items = stepsEl.querySelectorAll('li[data-step]');
-      let passed = true;
-      for (let i = 0; i < items.length; i++) {
-        const key = items[i].getAttribute('data-step');
-        items[i].classList.remove('egdesk-step--active', 'egdesk-step--done');
-        if (key === activeKey) {
-          items[i].classList.add('egdesk-step--active');
-          passed = false;
-        } else if (passed) {
-          items[i].classList.add('egdesk-step--done');
-        }
-      }
-    }
-    console.log('[egdesk-tunnel]', activeKey, detail || '');
+  function hideProgress() {
+    if (progressEl) progressEl.classList.add('egdesk-progress--done');
   }
 
   function legacyUrl() {
@@ -43,35 +22,15 @@
     return tunnelPath + sep + 'egdesk_transport=legacy';
   }
 
-  function showError(title, detail) {
-    if (loaderEl) {
-      loaderEl.classList.add('egdesk-loader--error');
-      loaderEl.setAttribute('aria-busy', 'false');
-    }
-    if (titleEl) titleEl.textContent = title;
-    if (statusEl) statusEl.textContent = detail;
-    if (errorActionsEl) {
-      errorActionsEl.hidden = false;
-      errorActionsEl.innerHTML =
-        '<a href="' +
+  function showError(detail) {
+    hideProgress();
+    if (errorEl) {
+      errorEl.style.display = 'block';
+      errorEl.innerHTML =
+        (detail || 'Connection failed') +
+        ' — <a href="' +
         legacyUrl() +
-        '">Use standard tunnel loading</a>';
-    }
-  }
-
-  function finishLoading() {
-    if (loaderEl) {
-      loaderEl.classList.add('egdesk-loader--done');
-      const spinner = loaderEl.querySelector('.egdesk-spinner');
-      if (spinner) spinner.textContent = '✓';
-      setTimeout(function () {
-        loaderEl.classList.add('egdesk-loader--hidden');
-        loaderEl.setAttribute('aria-busy', 'false');
-      }, 400);
-    }
-    if (contentEl) {
-      contentEl.hidden = false;
-      contentEl.classList.add('egdesk-content--visible');
+        '">Use standard loading</a>';
     }
   }
 
@@ -133,7 +92,7 @@
         return;
       }
       if (msg.type === 'relay_error') {
-        showError('Connection interrupted', msg.message || msg.code || 'Relay error');
+        showError(msg.message || msg.code || 'Relay error');
         return;
       }
       if (msg.type !== 'webrtc_signal' || !msg.signal) return;
@@ -177,11 +136,7 @@
 
     ws.onclose = () => pc.close();
 
-    return { pc, dc, ws, visitorPeer };
-  }
-
-  function dcSendJson(dc, obj) {
-    dc.send(JSON.stringify(obj));
+    return { dc };
   }
 
   function decodeTunnelBody(msg) {
@@ -218,25 +173,21 @@
           done = true;
           dc.removeEventListener('message', onMessage);
           resolve({
-            type: 'response',
-            request_id: requestId,
             status_code: msg.status_code,
             headers: msg.headers || {},
             body: decodeTunnelBody(msg),
           });
-        } else if (msg.type === 'stream_chunk' && msg.request_id === requestId) {
-          if (msg.body) chunks.push(msg.body);
         } else if (msg.type === 'stream_end' && msg.request_id === requestId) {
           clearTimeout(timer);
           done = true;
           dc.removeEventListener('message', onMessage);
           resolve({
-            type: 'response',
-            request_id: requestId,
             status_code: msg.status_code || 200,
             headers: msg.headers || {},
             body: chunks.join(''),
           });
+        } else if (msg.type === 'stream_chunk' && msg.request_id === requestId) {
+          if (msg.body) chunks.push(msg.body);
         }
       };
       dc.addEventListener('message', onMessage);
@@ -245,39 +196,35 @@
       if (tunnelId) {
         reqHeaders['x-forwarded-host'] = window.location.host;
       }
-      dcSendJson(dc, {
-        type: 'request',
-        request_id: requestId,
-        method: method,
-        path: path,
-        headers: reqHeaders,
-        tunnel_id: tunnelId || undefined,
-      });
+      dc.send(
+        JSON.stringify({
+          type: 'request',
+          request_id: requestId,
+          method: method,
+          path: path,
+          headers: reqHeaders,
+          tunnel_id: tunnelId || undefined,
+        }),
+      );
     });
   }
 
-  function renderErrorResponse(resp) {
-    finishLoading();
-    if (!contentEl) return;
-    contentEl.innerHTML =
-      '<div style="padding:2rem;font-family:system-ui,sans-serif;max-width:32rem;margin:2rem auto">' +
-      '<h1 style="font-size:1.1rem;margin:0 0 .5rem">Application returned HTTP ' +
-      resp.status_code +
-      '</h1>' +
-      '<p style="color:#5c6b7f;font-size:.9rem">The secure link worked, but the page could not be loaded.</p>' +
-      '<p><a href="' +
-      legacyUrl() +
-      '">Try standard tunnel loading</a></p></div>';
-  }
-
   function renderResponse(resp) {
+    hideProgress();
     const ct = (resp.headers && (resp.headers['content-type'] || resp.headers['Content-Type'])) || '';
     var body = resp.body || '';
     if (resp.status_code >= 400) {
-      renderErrorResponse(resp);
+      if (contentEl) {
+        contentEl.innerHTML =
+          '<div style="padding:2rem;font-family:system-ui,sans-serif">' +
+          '<p>HTTP ' +
+          resp.status_code +
+          '</p><p><a href="' +
+          legacyUrl() +
+          '">Try standard loading</a></p></div>';
+      }
       return;
     }
-    finishLoading();
     if (ct.includes('text/html') && contentEl) {
       const iframe = document.createElement('iframe');
       iframe.title = 'Hosted application';
@@ -292,27 +239,14 @@
 
   (async function main() {
     try {
-      setStep('bootstrap', 'Checking tunnel and your workspace…', 'Connecting');
       const bootstrap = await loadBootstrap();
-      setStep('webrtc', 'Negotiating an encrypted direct link…', 'Securing channel');
       const { dc } = await connectWebRtc(bootstrap);
-      setStep('fetch', 'Requesting your application…', 'Loading');
       const resp = await fetchOverDc(dc, 'GET', tunnelPath, {
         Accept: 'text/html,application/xhtml+xml,*/*',
       });
-      STEP_ORDER.forEach(function (k) {
-        const el = stepsEl && stepsEl.querySelector('[data-step="' + k + '"]');
-        if (el) {
-          el.classList.remove('egdesk-step--active');
-          el.classList.add('egdesk-step--done');
-        }
-      });
       renderResponse(resp);
     } catch (err) {
-      showError(
-        'Could not connect',
-        err && err.message ? err.message : 'An unexpected error occurred.',
-      );
+      showError(err && err.message ? err.message : 'Unexpected error');
     }
   })();
 })();

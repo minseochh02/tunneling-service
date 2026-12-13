@@ -3233,171 +3233,31 @@ def _tunnel_browser_shell_html(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>EGDesk — secure tunnel</title>
-  <meta name="color-scheme" content="light dark" />
+  <title>EGDesk</title>
   <style>
-    :root {{
-      --eg-bg: #0c1117;
-      --eg-surface: #151b24;
-      --eg-border: rgba(255,255,255,.08);
-      --eg-text: #e8edf4;
-      --eg-muted: #8b9cb3;
-      --eg-accent: #3d8bfd;
-      --eg-accent-dim: rgba(61,139,253,.15);
-      --eg-success: #3dd68c;
-      --eg-danger: #f87171;
+    html, body {{ height: 100%; margin: 0; background: #fff; }}
+    #egdesk-tunnel-progress {{
+      position: fixed; top: 0; left: 0; right: 0; height: 3px; z-index: 9999;
+      background: rgba(61,139,253,.2); overflow: hidden;
+      transition: opacity .2s ease;
     }}
-  @media (prefers-color-scheme: light) {{
-      :root {{
-        --eg-bg: #f4f6f9;
-        --eg-surface: #fff;
-        --eg-border: rgba(12,17,23,.1);
-        --eg-text: #0c1117;
-        --eg-muted: #5c6b7f;
-        --eg-accent-dim: rgba(61,139,253,.12);
-      }}
+    #egdesk-tunnel-progress.egdesk-progress--done {{ opacity: 0; pointer-events: none; }}
+    #egdesk-tunnel-progress span {{
+      display: block; height: 100%; width: 35%; background: #3d8bfd;
+      animation: egdesk-progress 1.1s ease-in-out infinite;
     }}
-    * {{ box-sizing: border-box; }}
-    html, body {{ height: 100%; margin: 0; }}
-    body {{
-      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-      background: var(--eg-bg);
-      color: var(--eg-text);
+    @keyframes egdesk-progress {{
+      0% {{ transform: translateX(-100%); }}
+      100% {{ transform: translateX(320%); }}
     }}
-    #egdesk-tunnel-app {{
-      min-height: 100%;
-      display: flex;
-      flex-direction: column;
+    #egdesk-tunnel-error {{
+      display: none; position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
+      max-width: 28rem; padding: .65rem 1rem; font: 14px/1.4 system-ui, sans-serif;
+      background: #1a1f28; color: #f4f6f9; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.2);
+      z-index: 10000;
     }}
-    #egdesk-tunnel-loader {{
-      flex: 1;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 1.5rem;
-      transition: opacity .35s ease, visibility .35s ease;
-    }}
-    #egdesk-tunnel-loader.egdesk-loader--hidden {{
-      opacity: 0;
-      visibility: hidden;
-      pointer-events: none;
-      position: absolute;
-      inset: 0;
-    }}
-    .egdesk-loader-card {{
-      width: min(22rem, 100%);
-      padding: 1.75rem 1.5rem 1.5rem;
-      background: var(--eg-surface);
-      border: 1px solid var(--eg-border);
-      border-radius: 14px;
-      box-shadow: 0 24px 48px rgba(0,0,0,.25);
-      text-align: center;
-    }}
-    .egdesk-brand {{
-      font-size: .7rem;
-      font-weight: 600;
-      letter-spacing: .14em;
-      text-transform: uppercase;
-      color: var(--eg-muted);
-      margin: 0 0 1.25rem;
-    }}
-    .egdesk-spinner {{
-      width: 40px;
-      height: 40px;
-      margin: 0 auto 1.25rem;
-      border: 3px solid var(--eg-border);
-      border-top-color: var(--eg-accent);
-      border-radius: 50%;
-      animation: egdesk-spin .85s linear infinite;
-    }}
-    #egdesk-tunnel-loader.egdesk-loader--error .egdesk-spinner {{
-      animation: none;
-      border-color: var(--eg-danger);
-      border-top-color: var(--eg-danger);
-    }}
-    #egdesk-tunnel-loader.egdesk-loader--done .egdesk-spinner {{
-      animation: none;
-      border: none;
-      background: var(--eg-accent-dim);
-      color: var(--eg-success);
-      line-height: 40px;
-      font-size: 1.25rem;
-    }}
-    @keyframes egdesk-spin {{ to {{ transform: rotate(360deg); }} }}
-    .egdesk-loader-title {{
-      margin: 0 0 .35rem;
-      font-size: 1.05rem;
-      font-weight: 600;
-    }}
-  #egdesk-tunnel-status {{
-      margin: 0 0 1.25rem;
-      font-size: .85rem;
-      color: var(--eg-muted);
-      line-height: 1.45;
-      min-height: 2.5em;
-    }}
-    .egdesk-steps {{
-      list-style: none;
-      margin: 0;
-      padding: 0;
-      text-align: left;
-      font-size: .8rem;
-    }}
-    .egdesk-steps li {{
-      display: flex;
-      align-items: center;
-      gap: .6rem;
-      padding: .45rem 0;
-      color: var(--eg-muted);
-      border-top: 1px solid var(--eg-border);
-    }}
-    .egdesk-steps li:first-child {{ border-top: none; }}
-    .egdesk-steps li::before {{
-      content: "";
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: var(--eg-border);
-      flex-shrink: 0;
-    }}
-    .egdesk-steps li.egdesk-step--active {{
-      color: var(--eg-text);
-      font-weight: 500;
-    }}
-    .egdesk-steps li.egdesk-step--active::before {{
-      background: var(--eg-accent);
-      box-shadow: 0 0 0 3px var(--eg-accent-dim);
-    }}
-    .egdesk-steps li.egdesk-step--done {{
-      color: var(--eg-muted);
-    }}
-    .egdesk-steps li.egdesk-step--done::before {{
-      background: var(--eg-success);
-    }}
-    #egdesk-tunnel-content {{
-      flex: 1;
-      display: none;
-      min-height: 0;
-    }}
-    #egdesk-tunnel-content.egdesk-content--visible {{
-      display: block;
-    }}
-    #egdesk-tunnel-content iframe {{
-      width: 100%;
-      height: 100vh;
-      border: 0;
-      display: block;
-      background: #fff;
-    }}
-    .egdesk-error-actions {{
-      margin-top: 1rem;
-    }}
-    .egdesk-error-actions a {{
-      color: var(--eg-accent);
-      font-size: .85rem;
-      text-decoration: none;
-    }}
-    .egdesk-error-actions a:hover {{ text-decoration: underline; }}
+    #egdesk-tunnel-error a {{ color: #7eb6ff; }}
+    #egdesk-tunnel-content iframe {{ width: 100%; height: 100vh; border: 0; display: block; }}
   </style>
 </head>
 <body>
@@ -3405,29 +3265,15 @@ def _tunnel_browser_shell_html(
     data-tunnel-id="{tunnel_id}"
     data-tunnel-path="{safe_path}"
     data-bootstrap-url="{bootstrap_url}"></div>
-  <div id="egdesk-tunnel-app">
-    <div id="egdesk-tunnel-loader" aria-live="polite" aria-busy="true">
-      <div class="egdesk-loader-card">
-        <p class="egdesk-brand">EGDesk secure tunnel</p>
-        <div class="egdesk-spinner" aria-hidden="true"></div>
-        <p class="egdesk-loader-title" id="egdesk-tunnel-title">Connecting</p>
-        <p id="egdesk-tunnel-status">Preparing an encrypted session to your workspace…</p>
-        <ul class="egdesk-steps" id="egdesk-tunnel-steps">
-          <li data-step="bootstrap">Establish session</li>
-          <li data-step="webrtc">Open secure link</li>
-          <li data-step="fetch">Load application</li>
-        </ul>
-        <div class="egdesk-error-actions" id="egdesk-tunnel-error-actions" hidden></div>
-      </div>
-    </div>
-    <div id="egdesk-tunnel-content" hidden></div>
-  </div>
+  <div id="egdesk-tunnel-progress" aria-hidden="true"><span></span></div>
+  <div id="egdesk-tunnel-error" role="alert"></div>
+  <div id="egdesk-tunnel-content"></div>
   <script src="{script_url}" defer></script>
 </body>
 </html>"""
 
 
-def _should_offer_webrtc_browser_shell(path: str, request: Request) -> bool:
+def _should_offer_webrtc_browser_shell(tunnel_id: str, path: str, request: Request) -> bool:
     if request.query_params.get("egdesk_transport") == "legacy":
         return False
     if request.method != "GET":
@@ -3442,6 +3288,12 @@ def _should_offer_webrtc_browser_shell(path: str, request: Request) -> bool:
     if p.startswith("visitor-auth") or p.startswith("bizinfo/"):
         return False
     if p == "webrtc-bootstrap" or p.startswith("webrtc-bootstrap/"):
+        return False
+    # In-tunnel link navigation: use full HTTP proxy (no second WebRTC bootstrap shell).
+    referer = (request.headers.get("referer") or "").lower()
+    host = (request.headers.get("host") or "").lower()
+    tunnel_prefix = f"/t/{tunnel_id.lower()}/"
+    if referer and host and host.split(":")[0] in referer and tunnel_prefix in referer:
         return False
     return True
 
@@ -4092,7 +3944,7 @@ async def _handle_tunnel_request(
     # ============================================
     # Browser WebRTC shell (visitor ↔ provider DC; gateway signals only)
     # ============================================
-    if _should_offer_webrtc_browser_shell(path, request) and tunnel_id in active_tunnels:
+    if _should_offer_webrtc_browser_shell(tunnel_id, path, request) and tunnel_id in active_tunnels:
         from fastapi.responses import HTMLResponse
 
         sess = create_visitor_session(tunnel_id)
