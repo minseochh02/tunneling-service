@@ -60,6 +60,13 @@ from tunnel_bandwidth import (
     encode_gzip_base64_body,
     strip_edge_request_headers,
 )
+from tunnel_webrtc_backhaul import (
+    AIORTC_AVAILABLE,
+    CAP_BACKHAUL,
+    CAP_SIGNALING,
+    TunnelWebRtcGateway,
+    parse_webrtc_signal_payload,
+)
 
 # Load environment variables
 load_dotenv()
@@ -284,6 +291,8 @@ def fail_pending_requests_for_tunnel(
     return count
 # Capabilities advertised by the desktop client via WS hello (e.g. {"body_base64"}).
 tunnel_capabilities: dict[str, set[str]] = {}
+# WebRTC backhaul sessions (optional; legacy clients use WSS only).
+tunnel_webrtc_sessions: dict[str, TunnelWebRtcGateway] = {}
 
 
 def _claim_active_tunnel(tunnel_id: str, websocket: WebSocket) -> bool:
@@ -408,6 +417,100 @@ def _encode_tunnel_request_body(
         return raw.decode("utf-8", errors="replace"), None
 
 
+async def _process_tunnel_client_message(data: dict, tunnel_id: str) -> None:
+    """Handle response / stream frames from desktop (WebSocket or WebRTC DC)."""
+    msg_type = data.get("type")
+    if msg_type == "response":
+        request_id = data.get("request_id")
+        resp_len = (
+            len(data["_raw_body_bytes"])
+            if data.get("_raw_body_bytes") is not None
+            else len(data.get("body") or "")
+        )
+        print(
+            f"📥 Received response for request {request_id}: status {data.get('status_code')}, "
+            f"body size: {resp_len} bytes"
+        )
+        if request_id in pending_requests:
+            print(f"✅ Resolving pending request {request_id}")
+            pending_requests[request_id].set_result(data)
+        else:
+            print(f"⚠️  Received response for unknown request: {request_id}")
+    elif msg_type == "stream_chunk":
+        request_id = data.get("request_id")
+        if request_id in streaming_requests:
+            print(f"📦 Received stream chunk for {request_id}: {len(data.get('body', ''))} bytes")
+            await streaming_requests[request_id].put(data)
+        else:
+            print(f"⚠️  Received stream chunk for unknown request: {request_id}")
+    elif msg_type == "stream_end":
+        request_id = data.get("request_id")
+        print(f"🏁 Received stream_end for {request_id}")
+        if request_id in streaming_requests:
+            await streaming_requests[request_id].put(None)
+
+
+async def _close_tunnel_webrtc_gateway(tunnel_id: str) -> None:
+    gw = tunnel_webrtc_sessions.pop(tunnel_id, None)
+    if gw is not None:
+        await gw.close()
+
+
+async def _ensure_tunnel_webrtc_gateway(
+    tunnel_id: str,
+    websocket: WebSocket,
+    device_id: str,
+) -> TunnelWebRtcGateway | None:
+    if not AIORTC_AVAILABLE or not device_id or device_id == "-":
+        return None
+    existing = tunnel_webrtc_sessions.get(tunnel_id)
+    if existing is not None:
+        return existing
+
+    async def send_ws_json(payload: dict) -> bool:
+        return await _ws_send_json(websocket, payload)
+
+    async def on_client_message(payload: dict) -> None:
+        await _process_tunnel_client_message(payload, tunnel_id)
+
+    gw = TunnelWebRtcGateway(
+        tunnel_id,
+        device_id,
+        send_ws_json,
+        on_client_message,
+        _encode_tunnel_request_body,
+    )
+    tunnel_webrtc_sessions[tunnel_id] = gw
+    print(
+        f"🔀 WebRTC backhaul session ready for {tunnel_id} (device={device_id}); "
+        "legacy WSS path remains until DC opens"
+    )
+    return gw
+
+
+def _gateway_connected_capabilities() -> list[str]:
+    caps = ["body_gzip", "ws_binary_frame"]
+    if AIORTC_AVAILABLE:
+        caps.extend([CAP_SIGNALING, CAP_BACKHAUL])
+    return caps
+
+
+async def _send_tunnel_sideband_frame(
+    tunnel_id: str,
+    websocket: WebSocket,
+    payload: dict,
+) -> None:
+    """Control frames (e.g. stream_cancel): prefer WebRTC DC when open, else legacy WSS."""
+    gw = tunnel_webrtc_sessions.get(tunnel_id)
+    if gw is not None and await gw.send_ws_json_message(payload):
+        return
+    try:
+        if websocket.client_state == WebSocketState.CONNECTED:
+            await websocket.send_json(payload)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+
+
 async def _send_tunnel_request_frame(
     websocket: WebSocket,
     *,
@@ -421,6 +524,28 @@ async def _send_tunnel_request_frame(
     bandwidth-efficient encoding supported by the connected desktop client.
     Returns (wire_bytes, encoding_label).
     """
+    webrtc = tunnel_webrtc_sessions.get(tunnel_id)
+    if webrtc is not None and webrtc.is_open():
+        try:
+            wire_bytes, enc_label = await webrtc.send_tunnel_request(
+                request_meta,
+                raw_body,
+                content_type,
+            )
+            bandwidth_tracker.record_ws_egress(
+                tunnel_id=tunnel_id,
+                method=str(request_meta.get("method") or "GET"),
+                path=str(request_meta.get("path") or "/"),
+                raw_bytes=len(raw_body),
+                wire_bytes=wire_bytes,
+                encoding=f"webrtc:{enc_label}",
+            )
+            return wire_bytes, f"webrtc:{enc_label}"
+        except Exception as exc:
+            print(
+                f"⚠️ WebRTC request send failed for {tunnel_id}, falling back to WSS: {exc}",
+            )
+
     caps = tunnel_capabilities.get(tunnel_id) or set()
     if raw_body and "ws_binary_frame" in caps:
         frame, body_enc = encode_egb1_frame(request_meta, raw_body, content_type)
@@ -2865,7 +2990,7 @@ async def tunnel_connect(websocket: WebSocket, name: str = None, device_id: str 
             "type": "connected",
             "tunnel_id": tunnel_id,
             "public_url": f"https://tunneling-service.onrender.com/t/{tunnel_id}/",
-            "capabilities": ["body_gzip", "ws_binary_frame"],
+            "capabilities": _gateway_connected_capabilities(),
         })
         if not sent:
             _remember_ws_close(None, None, initiator="client", phase="pre_connected_ack")
@@ -2927,36 +3052,25 @@ async def tunnel_connect(websocket: WebSocket, name: str = None, device_id: str 
 
             print(f"📨 WebSocket message received: type={data.get('type')}, request_id={data.get('request_id')}")
 
+            if data.get("type") == "webrtc_signal":
+                signal = parse_webrtc_signal_payload(data)
+                if signal:
+                    gw = tunnel_webrtc_sessions.get(tunnel_id)
+                    if gw is None:
+                        dev = tunnel_session_meta.get(id(websocket), {}).get("device_id", "-")
+                        gw = await _ensure_tunnel_webrtc_gateway(tunnel_id, websocket, str(dev))
+                    if gw is not None:
+                        await gw.handle_ws_signal(signal)
+                continue
+
             if data["type"] == "response":
-                request_id = data["request_id"]
-                resp_len = (
-                    len(data["_raw_body_bytes"])
-                    if data.get("_raw_body_bytes") is not None
-                    else len(data.get("body") or "")
-                )
-                print(f"📥 Received response for request {request_id}: status {data.get('status_code')}, body size: {resp_len} bytes")
-                if request_id in pending_requests:
-                    # Resolve the pending request with response
-                    print(f"✅ Resolving pending request {request_id}")
-                    pending_requests[request_id].set_result(data)
-                else:
-                    print(f"⚠️  Received response for unknown request: {request_id}")
+                await _process_tunnel_client_message(data, tunnel_id)
 
             elif data["type"] == "stream_chunk":
-                # Handle streaming response chunks (for SSE)
-                request_id = data["request_id"]
-                if request_id in streaming_requests:
-                    print(f"📦 Received stream chunk for {request_id}: {len(data.get('body', ''))} bytes")
-                    await streaming_requests[request_id].put(data)
-                else:
-                    print(f"⚠️  Received stream chunk for unknown request: {request_id}")
+                await _process_tunnel_client_message(data, tunnel_id)
 
             elif data["type"] == "stream_end":
-                # End of streaming response
-                request_id = data["request_id"]
-                print(f"🏁 Received stream_end for {request_id}")
-                if request_id in streaming_requests:
-                    await streaming_requests[request_id].put(None)  # Signal end
+                await _process_tunnel_client_message(data, tunnel_id)
 
             elif data.get("type") == "hello":
                 # Desktop client advertises protocol version + capabilities (e.g. body_base64).
@@ -2967,6 +3081,9 @@ async def tunnel_connect(websocket: WebSocket, name: str = None, device_id: str 
                     f"🤝 Hello from {tunnel_id}: protocol_version={data.get('protocol_version')} "
                     f"capabilities={sorted(caps)}"
                 )
+                if CAP_BACKHAUL in caps and AIORTC_AVAILABLE:
+                    dev = tunnel_session_meta.get(id(websocket), {}).get("device_id", "-")
+                    await _ensure_tunnel_webrtc_gateway(tunnel_id, websocket, str(dev))
 
             elif data.get("type") == "register_api_key":
                 # Zero-Trust Cloud Security (P0):
@@ -3028,6 +3145,7 @@ async def tunnel_connect(websocket: WebSocket, name: str = None, device_id: str 
                     queue.put_nowait(None)
 
         if released:
+            await _close_tunnel_webrtc_gateway(tunnel_id)
             fail_pending_requests_for_tunnel(tunnel_id)
             print(f"🧹 Cleaned up tunnel: {tunnel_id}")
         else:
@@ -4226,11 +4344,12 @@ async def _handle_tunnel_request(
                 
                 # Notify tunnel client to stop streaming
                 try:
-                    await websocket.send_json({
-                        "type": "stream_cancel",
-                        "request_id": request_id
-                    })
-                except:
+                    await _send_tunnel_sideband_frame(
+                        tunnel_id,
+                        websocket,
+                        {"type": "stream_cancel", "request_id": request_id},
+                    )
+                except Exception:
                     pass
                     
             except Exception as e:
