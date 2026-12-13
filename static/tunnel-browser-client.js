@@ -178,21 +178,11 @@
           body: data.body ? data.body : undefined,
           tunnel_id: tunnelId || undefined,
         });
-        const ct =
-          (resp.headers &&
-            (resp.headers['content-type'] || resp.headers['Content-Type'])) ||
-          '';
-        const isText =
-          !ct ||
-          ct.indexOf('text/') === 0 ||
-          ct.indexOf('application/javascript') === 0 ||
-          ct.indexOf('application/json') === 0 ||
-          ct.indexOf('application/xml') === 0;
         port.postMessage({
           type: 'egdesk-fetch-response',
           status: resp.status_code,
           headers: resp.headers || {},
-          body: isText ? new TextDecoder().decode(resp.body) : resp.body,
+          body: resp.body,
         });
       } catch (err) {
         port.postMessage({
