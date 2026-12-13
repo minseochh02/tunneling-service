@@ -9,6 +9,11 @@ var tunnelPrefix = '';
 var scopeReady = false;
 /** Window client id of the bootstrap shell (holds RTCPeerConnection). */
 var bridgeClientId = '';
+/** True when the shell reports an open RTCDataChannel. */
+var bridgeDcOpen = false;
+
+/** Max wait for shell → DC reply before falling back to network. */
+var BRIDGE_REPLY_MS = 12000;
 
 function syncPrefixFromScope() {
   try {
@@ -43,8 +48,15 @@ self.addEventListener('message', function (event) {
   }
   if (data.type === 'egdesk-bridge-host' && event.source && event.source.id) {
     bridgeClientId = event.source.id;
+    bridgeDcOpen = false;
     syncPrefixFromScope();
     event.source.postMessage({ type: 'egdesk-bridge-host-ack' });
+    return;
+  }
+  if (data.type === 'egdesk-bridge-dc') {
+    if (event.source && bridgeClientId && event.source.id === bridgeClientId) {
+      bridgeDcOpen = Boolean(data.open);
+    }
   }
 });
 
@@ -73,6 +85,24 @@ function tunnelPathFromUrl(url) {
   return rest + q;
 }
 
+/** Reload / top-level document navigation → let network serve a fresh bootstrap shell. */
+async function isTopLevelDocumentNavigation(event) {
+  if (event.request.mode !== 'navigate') {
+    return false;
+  }
+  if (event.request.destination && event.request.destination !== 'document') {
+    return false;
+  }
+  if (!event.clientId) {
+    return true;
+  }
+  var client = await self.clients.get(event.clientId);
+  if (!client) {
+    return true;
+  }
+  return client.frameType !== 'nested';
+}
+
 async function pickBridgeClient() {
   if (bridgeClientId) {
     var pinned = await self.clients.get(bridgeClientId);
@@ -80,87 +110,117 @@ async function pickBridgeClient() {
       return pinned;
     }
   }
-  var clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-  var under = clients.filter(function (c) {
-    return c.url && pathUnderTunnel(c.url);
-  });
-  if (!under.length) return null;
-  var top = under.find(function (c) {
-    return c.frameType === 'top-level';
-  });
-  return top || under[0];
+  return null;
 }
 
-async function bridgeFetch(request) {
-  var controller = await pickBridgeClient();
-  if (!controller) {
-    return new Response('Tunnel bridge not ready', { status: 503, statusText: 'No bridge' });
+async function bridgeIsLive() {
+  if (!bridgeClientId || !bridgeDcOpen) {
+    return false;
   }
+  var client = await pickBridgeClient();
+  return Boolean(client);
+}
 
+function networkFetch(request) {
+  return fetch(request);
+}
+
+function bridgeFetch(request, timeoutMs) {
   return new Promise(function (resolve, reject) {
-    var channel = new MessageChannel();
-    var done = false;
-    var timer = setTimeout(function () {
-      if (done) return;
-      done = true;
-      reject(new Error('bridge timeout'));
-    }, 300000);
+    pickBridgeClient()
+      .then(function (controller) {
+        if (!controller) {
+          reject(new Error('no bridge client'));
+          return;
+        }
 
-    channel.port1.onmessage = function (ev) {
-      var msg = ev.data;
-      if (!msg || done) return;
-      if (msg.type === 'egdesk-fetch-response') {
-        done = true;
-        clearTimeout(timer);
-        var headers = new Headers(msg.headers || {});
-        resolve(
-          new Response(msg.body, {
-            status: msg.status || 200,
-            headers: headers,
-          }),
-        );
-      } else if (msg.type === 'egdesk-fetch-error') {
-        done = true;
-        clearTimeout(timer);
-        reject(new Error(msg.message || 'fetch failed'));
-      }
-    };
+        var channel = new MessageChannel();
+        var done = false;
 
-    var headers = {};
-    request.headers.forEach(function (v, k) {
-      headers[k] = v;
-    });
+        function finish(err, response) {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          try {
+            channel.port1.close();
+          } catch (_) {
+            /* ignore */
+          }
+          if (err) reject(err);
+          else resolve(response);
+        }
 
-    var bodyPromise =
-      request.method !== 'GET' && request.method !== 'HEAD'
-        ? request.arrayBuffer()
-        : Promise.resolve(null);
-    bodyPromise
-      .then(function (bodyBuf) {
-        controller.postMessage(
-          {
-            type: 'egdesk-fetch',
-            path: tunnelPathFromUrl(request.url),
-            method: request.method,
-            headers: headers,
-            body: bodyBuf,
-          },
-          [channel.port2],
-        );
+        var timer = setTimeout(function () {
+          finish(new Error('bridge timeout'));
+        }, timeoutMs);
+
+        channel.port1.onmessage = function (ev) {
+          var msg = ev.data;
+          if (!msg || done) return;
+          if (msg.type === 'egdesk-fetch-response') {
+            var headers = new Headers(msg.headers || {});
+            finish(null, new Response(msg.body, { status: msg.status || 200, headers: headers }));
+          } else if (msg.type === 'egdesk-fetch-error') {
+            finish(new Error(msg.message || 'fetch failed'));
+          }
+        };
+
+        channel.port1.onmessageerror = function () {
+          finish(new Error('bridge port error'));
+        };
+
+        var headers = {};
+        request.headers.forEach(function (v, k) {
+          headers[k] = v;
+        });
+
+        var bodyPromise =
+          request.method !== 'GET' && request.method !== 'HEAD'
+            ? request.arrayBuffer()
+            : Promise.resolve(null);
+
+        bodyPromise
+          .then(function (bodyBuf) {
+            if (done) return;
+            controller.postMessage(
+              {
+                type: 'egdesk-fetch',
+                path: tunnelPathFromUrl(request.url),
+                method: request.method,
+                headers: headers,
+                body: bodyBuf,
+              },
+              [channel.port2],
+            );
+          })
+          .catch(function (err) {
+            finish(err);
+          });
       })
       .catch(reject);
   });
+}
+
+async function handleTunnelFetch(event) {
+  if (await isTopLevelDocumentNavigation(event)) {
+    bridgeDcOpen = false;
+    return networkFetch(event.request);
+  }
+
+  if (!(await bridgeIsLive())) {
+    return networkFetch(event.request);
+  }
+
+  try {
+    return await bridgeFetch(event.request, BRIDGE_REPLY_MS);
+  } catch (_) {
+    return networkFetch(event.request);
+  }
 }
 
 self.addEventListener('fetch', function (event) {
   if (!scopeReady || !pathUnderTunnel(event.request.url)) return;
   if (shouldBypass(event.request.url)) return;
   if (event.request.method === 'OPTIONS') return;
-  event.respondWith(
-    bridgeFetch(event.request).catch(function (err) {
-      return new Response(String(err && err.message ? err.message : err), {
-        status: 502,
-      });
-    }),
-  );
+  event.respondWith(handleTunnelFetch(event));
 });

@@ -133,7 +133,32 @@
 
     ws.onclose = () => pc.close();
 
-    return { dc };
+    return { dc, pc };
+  }
+
+  function postToSw(worker, payload) {
+    if (!worker) return;
+    try {
+      worker.postMessage(payload);
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  function notifySwDcState(worker, open) {
+    postToSw(worker, { type: 'egdesk-bridge-dc', open: !!open });
+  }
+
+  function wireDcSwLifecycle(worker, dc, pc) {
+    const markClosed = () => notifySwDcState(worker, false);
+    dc.addEventListener('close', markClosed);
+    dc.addEventListener('error', markClosed);
+    pc.addEventListener('connectionstatechange', () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        markClosed();
+      }
+    });
+    window.addEventListener('pagehide', markClosed);
   }
 
   async function registerServiceWorker() {
@@ -248,12 +273,16 @@
 
       const bootstrap = await loadBootstrap();
       const reg = await registerServiceWorker();
-      const { dc } = await connectWebRtc(bootstrap);
+      const { dc, pc } = await connectWebRtc(bootstrap);
 
       const mux = new Proto.TunnelDcMux(dc);
       mux.attach();
       initSwBridge(reg, mux);
       await waitForSwControl(reg);
+
+      const swWorker = navigator.serviceWorker.controller || reg.active;
+      wireDcSwLifecycle(swWorker, dc, pc);
+      notifySwDcState(swWorker, dc.readyState === 'open');
 
       hideProgress();
 
