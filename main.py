@@ -465,7 +465,16 @@ async def _ensure_tunnel_webrtc_gateway(
         return None
     existing = tunnel_webrtc_sessions.get(tunnel_id)
     if existing is not None:
-        return existing
+        same_socket = existing.websocket_id == id(websocket)
+        same_device = existing.device_id == device_id
+        if same_socket and same_device:
+            return existing
+        print(
+            f"🔀 Replacing WebRTC backhaul session for {tunnel_id} "
+            f"(socket={same_socket}, device={same_device})"
+        )
+        await existing.close()
+        tunnel_webrtc_sessions.pop(tunnel_id, None)
 
     async def send_ws_json(payload: dict) -> bool:
         return await _ws_send_json(websocket, payload)
@@ -479,6 +488,7 @@ async def _ensure_tunnel_webrtc_gateway(
         send_ws_json,
         on_client_message,
         _encode_tunnel_request_body,
+        websocket_id=id(websocket),
     )
     tunnel_webrtc_sessions[tunnel_id] = gw
     print(

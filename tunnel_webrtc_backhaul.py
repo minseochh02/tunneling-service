@@ -94,9 +94,12 @@ class TunnelWebRtcGateway:
         send_ws_json: SendWsJson,
         on_client_message: OnClientMessage,
         encode_request_body: EncodeRequestBody,
+        *,
+        websocket_id: int,
     ):
         self.tunnel_id = tunnel_id
         self.device_id = device_id
+        self.websocket_id = websocket_id
         self._send_ws_json = send_ws_json
         self._on_client_message = on_client_message
         self._encode_request_body = encode_request_body
@@ -133,8 +136,20 @@ class TunnelWebRtcGateway:
         if signal is None:
             return
         if signal.get("toDeviceId") != GATEWAY_PEER_ID:
+            logger.debug(
+                "tunnel/webrtc drop signal (toDeviceId) tunnel=%s got=%s",
+                self.tunnel_id,
+                signal.get("toDeviceId"),
+            )
             return
         if signal.get("fromDeviceId") != self.device_id:
+            logger.warning(
+                "tunnel/webrtc drop signal (fromDeviceId) tunnel=%s expected=%s got=%s type=%s",
+                self.tunnel_id,
+                self.device_id,
+                signal.get("fromDeviceId"),
+                signal.get("type"),
+            )
             return
 
         sig_type = signal["type"]
@@ -180,7 +195,20 @@ class TunnelWebRtcGateway:
             "fromDeviceId": GATEWAY_PEER_ID,
             "toDeviceId": self.device_id,
         }
-        await self._send_ws_json(pack_webrtc_signal_envelope(signal))
+        ok = await self._send_ws_json(pack_webrtc_signal_envelope(signal))
+        if not ok:
+            logger.warning(
+                "tunnel/webrtc failed to send %s on WSS tunnel=%s device=%s",
+                signal.get("type"),
+                self.tunnel_id,
+                self.device_id,
+            )
+        elif signal.get("type") == "answer":
+            logger.info(
+                "tunnel/webrtc sent answer on WSS tunnel=%s device=%s",
+                self.tunnel_id,
+                self.device_id,
+            )
 
     async def _handle_offer(self, signal: dict) -> None:
         sdp = signal.get("sdp")
