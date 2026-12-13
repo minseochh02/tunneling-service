@@ -67,6 +67,18 @@ from tunnel_webrtc_backhaul import (
     TunnelWebRtcGateway,
     parse_webrtc_signal_payload,
 )
+from tunnel_visitor_signaling import (
+    CAP_VISITOR_SIGNALING,
+    bind_visitor_websocket,
+    build_bootstrap_payload,
+    create_visitor_session,
+    drop_visitor_websocket,
+    gateway_visitor_capabilities,
+    get_session_for_ws,
+    relay_provider_signal_to_visitor,
+    relay_visitor_signal_to_provider,
+    visitor_sessions,
+)
 
 # Load environment variables
 load_dotenv()
@@ -499,10 +511,11 @@ async def _ensure_tunnel_webrtc_gateway(
 
 
 def _gateway_connected_capabilities() -> list[str]:
-    caps = ["body_gzip", "ws_binary_frame"]
+    caps = gateway_visitor_capabilities()
+    # Legacy gateway↔desktop aiortc backhaul (deprecated; browser↔provider is target).
     if AIORTC_AVAILABLE:
-        caps.extend([CAP_SIGNALING, CAP_BACKHAUL])
-    return caps
+        caps.extend([CAP_BACKHAUL])
+    return list(dict.fromkeys(caps))
 
 
 async def _send_tunnel_sideband_frame(
@@ -3065,12 +3078,34 @@ async def tunnel_connect(websocket: WebSocket, name: str = None, device_id: str 
             if data.get("type") == "webrtc_signal":
                 signal = parse_webrtc_signal_payload(data)
                 if signal:
-                    # Always bind to this socket (offers on a new WSS were often handled
-                    # by a stale session left from the replaced connection).
-                    dev = tunnel_session_meta.get(id(websocket), {}).get("device_id", "-")
-                    gw = await _ensure_tunnel_webrtc_gateway(tunnel_id, websocket, str(dev))
-                    if gw is not None:
-                        await gw.handle_ws_signal(signal)
+                    to_id = str(signal.get("toDeviceId") or "")
+                    from_id = str(signal.get("fromDeviceId") or "")
+                    if to_id.startswith("visitor:"):
+                        async def _send_vis(ws_target, payload: dict) -> bool:
+                            return await _ws_send_json(ws_target, payload)
+
+                        await relay_provider_signal_to_visitor(
+                            tunnel_id,
+                            signal,
+                            _send_vis,
+                        )
+                        continue
+                    dev = str(
+                        tunnel_session_meta.get(id(websocket), {}).get("device_id", "-")
+                    )
+                    if from_id.startswith("visitor:"):
+                        continue
+
+                    if (
+                        to_id == "tunnel-gateway"
+                        and AIORTC_AVAILABLE
+                        and CAP_BACKHAUL in (tunnel_capabilities.get(tunnel_id) or set())
+                    ):
+                        gw = await _ensure_tunnel_webrtc_gateway(
+                            tunnel_id, websocket, dev
+                        )
+                        if gw is not None:
+                            await gw.handle_ws_signal(signal)
                 else:
                     print(f"⚠️ Ignored malformed webrtc_signal for tunnel {tunnel_id}")
                 continue
@@ -3172,6 +3207,177 @@ async def tunnel_connect(websocket: WebSocket, name: str = None, device_id: str 
                 f"(failed {failed} in-flight request(s) from the replaced socket)"
             )
         tunnel_session_meta.pop(id(websocket), None)
+
+
+def _provider_device_for_tunnel(tunnel_id: str) -> str | None:
+    ws = active_tunnels.get(tunnel_id)
+    if ws is None:
+        return None
+    dev = (tunnel_session_meta.get(id(ws), {}).get("device_id") or "").strip()
+    if dev and dev != "-":
+        return dev
+    return None
+
+
+def _tunnel_browser_shell_html(
+    tunnel_id: str,
+    tunnel_path: str,
+    request_host: str,
+    session_id: str,
+) -> str:
+    bootstrap_url = f"https://{request_host}/t/{tunnel_id}/webrtc-bootstrap?session={session_id}"
+    script_url = f"https://{request_host}/static/tunnel-browser-client.js"
+    safe_path = tunnel_path if tunnel_path.startswith("/") else f"/{tunnel_path}"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EGDesk tunnel — {tunnel_id}</title>
+  <style>
+    body {{ font-family: system-ui, sans-serif; margin: 1rem; }}
+    #egdesk-tunnel-status {{ color: #444; margin-bottom: 1rem; }}
+  </style>
+</head>
+<body>
+  <div id="egdesk-tunnel-root"
+    data-tunnel-id="{tunnel_id}"
+    data-tunnel-path="{safe_path}"
+    data-bootstrap-url="{bootstrap_url}"></div>
+  <p id="egdesk-tunnel-status">Starting tunnel WebRTC…</p>
+  <div id="egdesk-tunnel-content"></div>
+  <script src="{script_url}" defer></script>
+</body>
+</html>"""
+
+
+def _should_offer_webrtc_browser_shell(path: str, request: Request) -> bool:
+    if request.query_params.get("egdesk_transport") == "legacy":
+        return False
+    if request.method != "GET":
+        return False
+    accept = (request.headers.get("accept") or "").lower()
+    if "text/html" not in accept and "*/*" not in accept:
+        return False
+    dest = (request.headers.get("sec-fetch-dest") or "").lower()
+    if dest and dest not in ("document", "iframe"):
+        return False
+    p = (path or "").strip().lower()
+    if p.startswith("visitor-auth") or p.startswith("bizinfo/"):
+        return False
+    if p == "webrtc-bootstrap" or p.startswith("webrtc-bootstrap/"):
+        return False
+    return True
+
+
+@app.get("/static/tunnel-browser-client.js")
+async def tunnel_browser_client_js():
+    import pathlib
+
+    here = pathlib.Path(__file__).resolve().parent
+    js_path = here / "static" / "tunnel-browser-client.js"
+    if not js_path.is_file():
+        return JSONResponse(status_code=404, content={"error": "not_found"})
+    return Response(
+        content=js_path.read_text(encoding="utf-8"),
+        media_type="application/javascript",
+        headers={"cache-control": "public, max-age=300"},
+    )
+
+
+@app.get("/t/{tunnel_id}/webrtc-bootstrap")
+async def tunnel_webrtc_bootstrap(tunnel_id: str, request: Request, session: str | None = None):
+    if tunnel_id not in active_tunnels:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "provider_offline", "message": "Tunnel provider is not connected"},
+        )
+    provider_device = _provider_device_for_tunnel(tunnel_id)
+    if not provider_device:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "provider_unknown", "message": "Provider device id unavailable"},
+        )
+    sess = None
+    session_key = session or request.cookies.get(f"egdesk_visitor_{tunnel_id}")
+    if session_key and session_key in visitor_sessions:
+        sess = visitor_sessions[session_key]
+        if sess.tunnel_id != tunnel_id:
+            sess = None
+    if sess is None:
+        sess = create_visitor_session(tunnel_id)
+    raw_path = request.query_params.get("path") or "/"
+    host = request.headers.get("host", "tunneling-service.onrender.com")
+    payload = build_bootstrap_payload(
+        tunnel_id=tunnel_id,
+        session=sess,
+        provider_device_id=provider_device,
+        request_host=host,
+        tunnel_path=raw_path,
+    )
+    return JSONResponse(content=payload)
+
+
+@app.websocket("/tunnel/visitor/signal")
+async def tunnel_visitor_signal(websocket: WebSocket, tunnel_id: str, session: str):
+    await websocket.accept()
+    sess = visitor_sessions.get(session)
+    if sess is None or sess.tunnel_id != tunnel_id:
+        await _ws_send_json(
+            websocket,
+            {"type": "relay_error", "code": "session_expired", "message": "Invalid visitor session"},
+        )
+        await websocket.close(code=1008)
+        return
+    if tunnel_id not in active_tunnels:
+        await _ws_send_json(
+            websocket,
+            {"type": "relay_error", "code": "provider_offline", "message": "Provider offline"},
+        )
+        await websocket.close(code=1013)
+        return
+    provider_device = _provider_device_for_tunnel(tunnel_id)
+    if not provider_device:
+        await websocket.close(code=1011)
+        return
+
+    bind_visitor_websocket(session, websocket)
+    provider_ws = active_tunnels.get(tunnel_id)
+    print(
+        f"🌐 Visitor signal WS tunnel={tunnel_id} session={session} peer={sess.visitor_peer}"
+    )
+    try:
+        while True:
+            try:
+                data = await websocket.receive_json()
+            except WebSocketDisconnect:
+                break
+            if not isinstance(data, dict) or data.get("type") != "webrtc_signal":
+                continue
+            signal = parse_webrtc_signal_payload(data)
+            if not signal:
+                continue
+            provider_ws = active_tunnels.get(tunnel_id)
+            if provider_ws is None or provider_ws.client_state != WebSocketState.CONNECTED:
+                await _ws_send_json(
+                    websocket,
+                    {"type": "relay_error", "code": "provider_offline", "message": "Provider offline"},
+                )
+                continue
+
+            async def _send_provider(payload: dict) -> bool:
+                return await _ws_send_json(provider_ws, payload)
+
+            await relay_visitor_signal_to_provider(
+                tunnel_id,
+                signal,
+                provider_device,
+                sess.visitor_peer,
+                _send_provider,
+            )
+    finally:
+        drop_visitor_websocket(websocket)
+
 
 @app.get("/t/{tunnel_id}/ping")
 async def ping_server(tunnel_id: str, request: Request):
@@ -3706,6 +3912,31 @@ async def _handle_tunnel_request(
         else:
             print(f"🔐 Visitor auth gateway: {request.method} /{path} for tunnel {tunnel_id}")
         return await handle_visitor_auth_http(tunnel_id, path, request, supabase)
+
+    # ============================================
+    # Browser WebRTC shell (visitor ↔ provider DC; gateway signals only)
+    # ============================================
+    if _should_offer_webrtc_browser_shell(path, request) and tunnel_id in active_tunnels:
+        from fastapi.responses import HTMLResponse
+
+        sess = create_visitor_session(tunnel_id)
+        host = request.headers.get("host", "tunneling-service.onrender.com")
+        rel_path = "/" + path if path else "/"
+        if request.url.query and request.query_params.get("egdesk_transport") != "legacy":
+            rel_path += "?" + str(request.url.query)
+        html = _tunnel_browser_shell_html(tunnel_id, rel_path, host, sess.session_id)
+        response = HTMLResponse(content=html, status_code=200)
+        response.set_cookie(
+            key=f"egdesk_visitor_{tunnel_id}",
+            value=sess.session_id,
+            httponly=True,
+            secure=True,
+            samesite="lax",
+            max_age=3600,
+            path=f"/t/{tunnel_id}",
+        )
+        print(f"🌐 WebRTC browser shell tunnel={tunnel_id} path=/{path} session={sess.session_id}")
+        return response
 
     # ============================================
     # Bizinfo (기업마당) — handled on this gateway, not forwarded to EGDesk.
