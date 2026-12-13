@@ -1,0 +1,10 @@
+# Optional Render Blueprint — sync in dashboard or set equivalent settings manually.
+services:
+  - type: web
+    name: tunneling-service
+    runtime: python
+    buildCommand: bash scripts/render_build.sh
+    # startCommand: set in dashboard to your existing uvicorn command
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"

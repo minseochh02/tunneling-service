@@ -8,4 +8,6 @@ certifi==2026.10.19
 starlette==1.0.1
 python-multipart==0.0.32
 defusedxml==0.7.1
+# aiortc → PyAV; pin av so pip uses manylinux wheels on 3.12–3.13 (no cp314 wheel yet).
+av==13.1.0
 aiortc==1.10.1
