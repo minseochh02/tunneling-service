@@ -14,6 +14,7 @@ var bridgeDcOpen = false;
 
 /** Max wait for shell → DC reply before falling back to network. */
 var BRIDGE_REPLY_MS = 12000;
+var BRIDGE_REPLY_POST_MS = 120000;
 
 function syncPrefixFromScope() {
   try {
@@ -151,6 +152,12 @@ function bridgeFetch(request, timeoutMs) {
         }
 
         var timer = setTimeout(function () {
+          console.warn(
+            '[egdesk-sw] bridge timeout',
+            request.method,
+            tunnelPathFromUrl(request.url),
+            timeoutMs + 'ms',
+          );
           finish(new Error('bridge timeout'));
         }, timeoutMs);
 
@@ -161,6 +168,13 @@ function bridgeFetch(request, timeoutMs) {
             var headers = new Headers(msg.headers || {});
             finish(null, new Response(msg.body, { status: msg.status || 200, headers: headers }));
           } else if (msg.type === 'egdesk-fetch-error') {
+            console.warn(
+              '[egdesk-sw] bridge error',
+              request.method,
+              tunnelPathFromUrl(request.url),
+              msg.message || 'fetch failed',
+              msg.bridgeReqId || '',
+            );
             finish(new Error(msg.message || 'fetch failed'));
           }
         };
@@ -182,10 +196,24 @@ function bridgeFetch(request, timeoutMs) {
         bodyPromise
           .then(function (bodyBuf) {
             if (done) return;
+            var bridgeReqId =
+              'sw_' +
+              Math.random().toString(36).slice(2) +
+              Date.now().toString(36);
+            var tunnelPath = tunnelPathFromUrl(request.url);
+            var bodyLen = bodyBuf ? bodyBuf.byteLength : 0;
+            console.log(
+              '[egdesk-sw] bridge',
+              bridgeReqId,
+              request.method,
+              tunnelPath,
+              'body_len=' + bodyLen,
+            );
             controller.postMessage(
               {
                 type: 'egdesk-fetch',
-                path: tunnelPathFromUrl(request.url),
+                bridgeReqId: bridgeReqId,
+                path: tunnelPath,
                 method: request.method,
                 headers: headers,
                 body: bodyBuf,
@@ -211,8 +239,12 @@ async function handleTunnelFetch(event) {
     return networkFetch(event.request);
   }
 
+  var bridgeMs =
+    event.request.method === 'GET' || event.request.method === 'HEAD'
+      ? BRIDGE_REPLY_MS
+      : BRIDGE_REPLY_POST_MS;
   try {
-    return await bridgeFetch(event.request, BRIDGE_REPLY_MS);
+    return await bridgeFetch(event.request, bridgeMs);
   } catch (_) {
     return networkFetch(event.request);
   }

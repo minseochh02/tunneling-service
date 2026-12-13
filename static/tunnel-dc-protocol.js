@@ -22,10 +22,21 @@
     be.setUint16(0, val, false);
   }
 
+  function toUint8Array(payload) {
+    if (!payload) return new Uint8Array(0);
+    if (payload instanceof Uint8Array) return payload;
+    if (payload instanceof ArrayBuffer) return new Uint8Array(payload);
+    if (ArrayBuffer.isView(payload)) {
+      return new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength);
+    }
+    return new Uint8Array(0);
+  }
+
   function packChunkFrame(metaJson, payload) {
     var meta = utf8Encode(metaJson);
     if (meta.length > 65535) throw new Error('chunk meta too large');
-    var payLen = payload ? payload.byteLength : 0;
+    var pay = toUint8Array(payload);
+    var payLen = pay.byteLength;
     var out = new Uint8Array(7 + meta.length + payLen);
     out[0] = 69;
     out[1] = 84;
@@ -35,7 +46,7 @@
     var dv = new DataView(out.buffer);
     writeU16(dv, 5, meta.length);
     out.set(meta, 7);
-    if (payLen) out.set(new Uint8Array(payload), 7 + meta.length);
+    if (payLen) out.set(pay, 7 + meta.length);
     return out.buffer;
   }
 
@@ -146,10 +157,22 @@
     var dc = this.dc;
     return new Promise(function (resolve, reject) {
       var timer = setTimeout(function () {
+        console.warn(
+          '[egdesk-dc] request timeout',
+          id,
+          (spec.method || 'GET').toUpperCase(),
+          spec.path || '/',
+        );
         delete self.pending[id];
         reject(new Error('request timeout'));
       }, spec.timeoutMs || 300000);
       self.pending[id] = { resolve: resolve, reject: reject, timer: timer, chunks: [] };
+
+      var bodyLen = 0;
+      if (spec.body) {
+        if (spec.body.byteLength !== undefined) bodyLen = spec.body.byteLength;
+        else if (spec.body instanceof ArrayBuffer) bodyLen = spec.body.byteLength;
+      }
 
       var meta = {
         v: 2,
@@ -159,16 +182,24 @@
         path: spec.path,
         headers: spec.headers || {},
         tunnel_id: spec.tunnel_id,
-        body_length: spec.body ? spec.body.byteLength : 0,
+        body_length: bodyLen,
       };
+
+      console.log(
+        '[egdesk-dc] request',
+        id,
+        meta.method,
+        meta.path,
+        'body_length=' + bodyLen,
+      );
 
       dc.send(JSON.stringify(meta));
 
       var body = spec.body;
-      if (!body || !body.byteLength) return;
+      if (!bodyLen) return;
 
       (async function sendBody() {
-        var u8 = new Uint8Array(body);
+        var u8 = body instanceof Uint8Array ? body : new Uint8Array(body);
         var seq = 0;
         for (var off = 0; off < u8.length; off += self.chunkSize) {
           await waitDcDrain(dc);
@@ -185,9 +216,12 @@
             dir: 'req',
             fin: fin,
           });
-          dc.send(packChunkFrame(chunkMeta, slice.buffer));
+          dc.send(packChunkFrame(chunkMeta, slice));
         }
-      })().catch(reject);
+      })().catch(function (err) {
+        console.warn('[egdesk-dc] request body send failed', id, err && err.message ? err.message : err);
+        reject(err);
+      });
     });
   };
 

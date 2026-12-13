@@ -194,25 +194,53 @@
 
       const headers = data.headers || {};
       headers['x-forwarded-host'] = window.location.host;
+      const bridgeReqId = data.bridgeReqId || '';
+      const method = data.method || 'GET';
+      const reqPath = data.path || '/';
+      const bodyBuf = data.body;
+      const bodyLen =
+        bodyBuf && bodyBuf.byteLength !== undefined ? bodyBuf.byteLength : bodyBuf ? bodyBuf.size || 0 : 0;
+      const t0 = Date.now();
+      console.log('[egdesk-bridge] fetch', bridgeReqId, method, reqPath, 'body_len=' + bodyLen);
 
       try {
         const resp = await mux.httpFetch({
-          method: data.method || 'GET',
-          path: data.path || '/',
+          request_id: bridgeReqId || undefined,
+          method: method,
+          path: reqPath,
           headers: headers,
-          body: data.body ? data.body : undefined,
+          body: bodyBuf || undefined,
           tunnel_id: tunnelId || undefined,
         });
+        console.log(
+          '[egdesk-bridge] ok',
+          bridgeReqId,
+          method,
+          reqPath,
+          resp.status_code,
+          Date.now() - t0 + 'ms',
+        );
         port.postMessage({
           type: 'egdesk-fetch-response',
+          bridgeReqId: bridgeReqId,
           status: resp.status_code,
           headers: resp.headers || {},
           body: resp.body,
         });
       } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        console.warn(
+          '[egdesk-bridge] fail',
+          bridgeReqId,
+          method,
+          reqPath,
+          msg,
+          Date.now() - t0 + 'ms',
+        );
         port.postMessage({
           type: 'egdesk-fetch-error',
-          message: err && err.message ? err.message : String(err),
+          bridgeReqId: bridgeReqId,
+          message: msg,
         });
       }
     });
