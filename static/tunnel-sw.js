@@ -100,6 +100,13 @@ function tunnelPathFromUrl(url) {
   return rest + q;
 }
 
+/** Next @egdesk/next-api-plugin MCP proxies — must use WebRTC bridge, never Render HTTP. */
+function isEgdeskMcpProxyPath(tunnelPath) {
+  if (!tunnelPath || typeof tunnelPath !== 'string') return false;
+  var pathOnly = tunnelPath.split('?')[0];
+  return pathOnly.indexOf('__') >= 0 && pathOnly.indexOf('_proxy') >= 0;
+}
+
 /** Reload / top-level document navigation → let network serve a fresh bootstrap shell. */
 async function isTopLevelDocumentNavigation(event) {
   if (event.request.mode !== 'navigate') {
@@ -136,13 +143,31 @@ function networkFetch(request) {
   return fetch(request);
 }
 
-function bridgeFailureResponse(request, err) {
+function bridgeFailureResponse(request, err, reason) {
   var msg = err && err.message ? err.message : String(err);
   return new Response(
     JSON.stringify({
       error: 'egdesk_tunnel_bridge_failed',
+      reason: reason || 'bridge_error',
       message: msg,
       path: tunnelPathFromUrl(request.url),
+    }),
+    {
+      status: 502,
+      headers: { 'content-type': 'application/json' },
+    },
+  );
+}
+
+function proxyRequiresWebrtcResponse(tunnelPath, reason) {
+  console.warn('[egdesk-sw] __*_proxy blocked from Render fallback', tunnelPath, reason);
+  return new Response(
+    JSON.stringify({
+      error: 'egdesk_tunnel_proxy_requires_webrtc',
+      reason: reason || 'bridge_not_ready',
+      message:
+        'This MCP proxy request must be served over the WebRTC data channel (reload the tunnel tab if the bridge died). It cannot fall back to the public tunnel without an API key.',
+      path: tunnelPath,
     }),
     {
       status: 502,
@@ -266,6 +291,9 @@ async function handleTunnelFetch(event) {
 
   var bridgeClient = await pickBridgeClient();
   if (!bridgeClient) {
+    if (isEgdeskMcpProxyPath(tunnelPath)) {
+      return proxyRequiresWebrtcResponse(tunnelPath, 'no_shell_client');
+    }
     console.warn(
       '[egdesk-sw] network fallback (no shell client)',
       event.request.method,
@@ -295,6 +323,9 @@ async function handleTunnelFetch(event) {
       tunnelPath,
       err && err.message ? err.message : err,
     );
+    if (isEgdeskMcpProxyPath(tunnelPath)) {
+      return bridgeFailureResponse(event.request, err, 'proxy_bridge_failed');
+    }
     return bridgeFailureResponse(event.request, err);
   }
 }
