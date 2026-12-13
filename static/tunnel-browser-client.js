@@ -188,7 +188,16 @@
 
     navigator.serviceWorker.addEventListener('message', async (ev) => {
       const data = ev.data;
-      if (!data || data.type !== 'egdesk-fetch') return;
+      if (!data || typeof data !== 'object') return;
+
+      if (data.type === 'egdesk-sw-activate') {
+        if (shellSession.dc && shellSession.dc.readyState === 'open') {
+          void shellSession.reregisterSwBridge();
+        }
+        return;
+      }
+
+      if (data.type !== 'egdesk-fetch') return;
       const port = ev.ports && ev.ports[0];
       if (!port) return;
 
@@ -292,6 +301,20 @@
     });
   }
 
+  const shellSession = {
+    dc: null,
+    pc: null,
+    reg: null,
+    async reregisterSwBridge() {
+      const worker = navigator.serviceWorker.controller || this.reg?.active;
+      if (!worker || !this.dc || this.dc.readyState !== 'open') return;
+      worker.postMessage({ type: 'egdesk-tunnel-init', tunnelPrefix: normalizePrefix() });
+      worker.postMessage({ type: 'egdesk-bridge-host' });
+      notifySwDcState(worker, true);
+      console.log('[egdesk-bridge] re-registered shell with service worker after SW activate');
+    },
+  };
+
   (async function main() {
     try {
       const Proto = window.TunnelDcProtocol;
@@ -302,6 +325,9 @@
       const bootstrap = await loadBootstrap();
       const reg = await registerServiceWorker();
       const { dc, pc } = await connectWebRtc(bootstrap);
+      shellSession.dc = dc;
+      shellSession.pc = pc;
+      shellSession.reg = reg;
 
       const mux = new Proto.TunnelDcMux(dc);
       mux.attach();

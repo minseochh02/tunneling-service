@@ -9,10 +9,10 @@ var tunnelPrefix = '';
 var scopeReady = false;
 /** Window client id of the bootstrap shell (holds RTCPeerConnection). */
 var bridgeClientId = '';
-/** True when the shell reports an open RTCDataChannel. */
+/** Shell-reported DC state (hint only; bridge still attempted when client exists). */
 var bridgeDcOpen = false;
 
-/** Max wait for shell → DC reply before falling back to network. */
+/** Max wait for shell → DC reply before failing the fetch (not Render proxy). */
 var BRIDGE_REPLY_MS = 12000;
 var BRIDGE_REPLY_POST_MS = 120000;
 
@@ -28,10 +28,21 @@ function syncPrefixFromScope() {
   }
 }
 
+function notifyClientsSwActivated() {
+  return self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (clients) {
+    clients.forEach(function (c) {
+      if (c.url && pathUnderTunnel(c.url) && c.frameType === 'top-level') {
+        c.postMessage({ type: 'egdesk-sw-activate' });
+      }
+    });
+  });
+}
+
 self.addEventListener('activate', function (event) {
   event.waitUntil(
     self.clients.claim().then(function () {
       syncPrefixFromScope();
+      return notifyClientsSwActivated();
     }),
   );
 });
@@ -48,8 +59,11 @@ self.addEventListener('message', function (event) {
     return;
   }
   if (data.type === 'egdesk-bridge-host' && event.source && event.source.id) {
+    var replaced = bridgeClientId && bridgeClientId !== event.source.id;
     bridgeClientId = event.source.id;
-    bridgeDcOpen = false;
+    if (replaced) {
+      bridgeDcOpen = false;
+    }
     syncPrefixFromScope();
     event.source.postMessage({ type: 'egdesk-bridge-host-ack' });
     return;
@@ -111,19 +125,30 @@ async function pickBridgeClient() {
       return pinned;
     }
   }
-  return null;
-}
-
-async function bridgeIsLive() {
-  if (!bridgeClientId || !bridgeDcOpen) {
-    return false;
-  }
-  var client = await pickBridgeClient();
-  return Boolean(client);
+  var clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  var top = clients.find(function (c) {
+    return c.url && pathUnderTunnel(c.url) && c.frameType === 'top-level';
+  });
+  return top || null;
 }
 
 function networkFetch(request) {
   return fetch(request);
+}
+
+function bridgeFailureResponse(request, err) {
+  var msg = err && err.message ? err.message : String(err);
+  return new Response(
+    JSON.stringify({
+      error: 'egdesk_tunnel_bridge_failed',
+      message: msg,
+      path: tunnelPathFromUrl(request.url),
+    }),
+    {
+      status: 502,
+      headers: { 'content-type': 'application/json' },
+    },
+  );
 }
 
 function bridgeFetch(request, timeoutMs) {
@@ -157,6 +182,7 @@ function bridgeFetch(request, timeoutMs) {
             request.method,
             tunnelPathFromUrl(request.url),
             timeoutMs + 'ms',
+            'bridge_dc_open=' + bridgeDcOpen,
           );
           finish(new Error('bridge timeout'));
         }, timeoutMs);
@@ -208,6 +234,7 @@ function bridgeFetch(request, timeoutMs) {
               request.method,
               tunnelPath,
               'body_len=' + bodyLen,
+              'bridge_dc_open=' + bridgeDcOpen,
             );
             controller.postMessage(
               {
@@ -230,13 +257,29 @@ function bridgeFetch(request, timeoutMs) {
 }
 
 async function handleTunnelFetch(event) {
+  var tunnelPath = tunnelPathFromUrl(event.request.url);
+
   if (await isTopLevelDocumentNavigation(event)) {
     bridgeDcOpen = false;
     return networkFetch(event.request);
   }
 
-  if (!(await bridgeIsLive())) {
+  var bridgeClient = await pickBridgeClient();
+  if (!bridgeClient) {
+    console.warn(
+      '[egdesk-sw] network fallback (no shell client)',
+      event.request.method,
+      tunnelPath,
+    );
     return networkFetch(event.request);
+  }
+
+  if (!bridgeDcOpen) {
+    console.warn(
+      '[egdesk-sw] bridge attempt without dc_open hint (SW may have restarted)',
+      event.request.method,
+      tunnelPath,
+    );
   }
 
   var bridgeMs =
@@ -245,8 +288,14 @@ async function handleTunnelFetch(event) {
       : BRIDGE_REPLY_POST_MS;
   try {
     return await bridgeFetch(event.request, bridgeMs);
-  } catch (_) {
-    return networkFetch(event.request);
+  } catch (err) {
+    console.warn(
+      '[egdesk-sw] bridge failed — not proxying to Render',
+      event.request.method,
+      tunnelPath,
+      err && err.message ? err.message : err,
+    );
+    return bridgeFailureResponse(event.request, err);
   }
 }
 
