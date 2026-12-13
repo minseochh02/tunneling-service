@@ -107,6 +107,17 @@ function isEgdeskMcpProxyPath(tunnelPath) {
   return pathOnly.indexOf('__') >= 0 && pathOnly.indexOf('_proxy') >= 0;
 }
 
+/** Safe to fall back to gateway WSS when browser↔provider DC bridge is down. */
+function isStaticLegacyFallbackPath(tunnelPath) {
+  if (!tunnelPath || typeof tunnelPath !== 'string') return false;
+  var pathOnly = tunnelPath.split('?')[0].toLowerCase();
+  if (pathOnly.indexOf('/_next/static/') >= 0) return true;
+  if (pathOnly.indexOf('/_next/image') >= 0) return true;
+  if (pathOnly.indexOf('/static/') >= 0) return true;
+  if (/\.(js|css|map|woff2?|ttf|ico|png|jpe?g|webp|svg|gif)(\?|$)/.test(pathOnly)) return true;
+  return false;
+}
+
 /** Reload / top-level document navigation → let network serve a fresh bootstrap shell. */
 async function isTopLevelDocumentNavigation(event) {
   if (event.request.mode !== 'navigate') {
@@ -318,7 +329,7 @@ async function handleTunnelFetch(event) {
     return await bridgeFetch(event.request, bridgeMs);
   } catch (err) {
     console.warn(
-      '[egdesk-sw] bridge failed — not proxying to Render',
+      '[egdesk-sw] bridge failed',
       event.request.method,
       tunnelPath,
       err && err.message ? err.message : err,
@@ -326,6 +337,15 @@ async function handleTunnelFetch(event) {
     if (isEgdeskMcpProxyPath(tunnelPath)) {
       return bridgeFailureResponse(event.request, err, 'proxy_bridge_failed');
     }
+    if (isStaticLegacyFallbackPath(tunnelPath)) {
+      console.warn(
+        '[egdesk-sw] static asset → gateway WSS fallback',
+        event.request.method,
+        tunnelPath,
+      );
+      return networkFetch(event.request);
+    }
+    console.warn('[egdesk-sw] bridge failed — not proxying to Render', event.request.method, tunnelPath);
     return bridgeFailureResponse(event.request, err);
   }
 }

@@ -338,6 +338,15 @@
       wireDcSwLifecycle(swWorker, dc, pc);
       notifySwDcState(swWorker, dc.readyState === 'open');
 
+      if (shellSession._dcHeartbeat) {
+        clearInterval(shellSession._dcHeartbeat);
+      }
+      shellSession._dcHeartbeat = setInterval(function () {
+        if (dc.readyState !== 'open') return;
+        var worker = navigator.serviceWorker.controller || shellSession.reg?.active;
+        notifySwDcState(worker, true);
+      }, 3000);
+
       hideProgress();
 
       // Bootstrap shell stays top-level forever (do NOT location.replace — that kills RTCPeerConnection).
