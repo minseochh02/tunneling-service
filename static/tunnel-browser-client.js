@@ -126,6 +126,19 @@
     dc.send(JSON.stringify(obj));
   }
 
+  function decodeTunnelBody(msg) {
+    var body = msg.body || '';
+    if (!body || msg.body_encoding !== 'base64') {
+      return body;
+    }
+    var bin = atob(body);
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return new TextDecoder().decode(bytes);
+  }
+
   function fetchOverDc(dc, method, path, headers) {
     const requestId = 'br_' + randomId();
     return new Promise((resolve, reject) => {
@@ -146,7 +159,13 @@
           clearTimeout(timer);
           done = true;
           dc.removeEventListener('message', onMessage);
-          resolve(msg);
+          resolve({
+            type: 'response',
+            request_id: requestId,
+            status_code: msg.status_code,
+            headers: msg.headers || {},
+            body: decodeTunnelBody(msg),
+          });
         } else if (msg.type === 'stream_chunk' && msg.request_id === requestId) {
           if (msg.body) chunks.push(msg.body);
         } else if (msg.type === 'stream_end' && msg.request_id === requestId) {
@@ -176,7 +195,7 @@
 
   function renderResponse(resp) {
     const ct = (resp.headers && (resp.headers['content-type'] || resp.headers['Content-Type'])) || '';
-    const body = resp.body || '';
+    var body = resp.body || '';
     if (resp.status_code >= 400) {
       contentEl.textContent = 'HTTP ' + resp.status_code + '\n' + body;
       return;
