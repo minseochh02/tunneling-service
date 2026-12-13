@@ -3233,10 +3233,171 @@ def _tunnel_browser_shell_html(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>EGDesk tunnel — {tunnel_id}</title>
+  <title>EGDesk — secure tunnel</title>
+  <meta name="color-scheme" content="light dark" />
   <style>
-    body {{ font-family: system-ui, sans-serif; margin: 1rem; }}
-    #egdesk-tunnel-status {{ color: #444; margin-bottom: 1rem; }}
+    :root {{
+      --eg-bg: #0c1117;
+      --eg-surface: #151b24;
+      --eg-border: rgba(255,255,255,.08);
+      --eg-text: #e8edf4;
+      --eg-muted: #8b9cb3;
+      --eg-accent: #3d8bfd;
+      --eg-accent-dim: rgba(61,139,253,.15);
+      --eg-success: #3dd68c;
+      --eg-danger: #f87171;
+    }}
+  @media (prefers-color-scheme: light) {{
+      :root {{
+        --eg-bg: #f4f6f9;
+        --eg-surface: #fff;
+        --eg-border: rgba(12,17,23,.1);
+        --eg-text: #0c1117;
+        --eg-muted: #5c6b7f;
+        --eg-accent-dim: rgba(61,139,253,.12);
+      }}
+    }}
+    * {{ box-sizing: border-box; }}
+    html, body {{ height: 100%; margin: 0; }}
+    body {{
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--eg-bg);
+      color: var(--eg-text);
+    }}
+    #egdesk-tunnel-app {{
+      min-height: 100%;
+      display: flex;
+      flex-direction: column;
+    }}
+    #egdesk-tunnel-loader {{
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.5rem;
+      transition: opacity .35s ease, visibility .35s ease;
+    }}
+    #egdesk-tunnel-loader.egdesk-loader--hidden {{
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+      position: absolute;
+      inset: 0;
+    }}
+    .egdesk-loader-card {{
+      width: min(22rem, 100%);
+      padding: 1.75rem 1.5rem 1.5rem;
+      background: var(--eg-surface);
+      border: 1px solid var(--eg-border);
+      border-radius: 14px;
+      box-shadow: 0 24px 48px rgba(0,0,0,.25);
+      text-align: center;
+    }}
+    .egdesk-brand {{
+      font-size: .7rem;
+      font-weight: 600;
+      letter-spacing: .14em;
+      text-transform: uppercase;
+      color: var(--eg-muted);
+      margin: 0 0 1.25rem;
+    }}
+    .egdesk-spinner {{
+      width: 40px;
+      height: 40px;
+      margin: 0 auto 1.25rem;
+      border: 3px solid var(--eg-border);
+      border-top-color: var(--eg-accent);
+      border-radius: 50%;
+      animation: egdesk-spin .85s linear infinite;
+    }}
+    #egdesk-tunnel-loader.egdesk-loader--error .egdesk-spinner {{
+      animation: none;
+      border-color: var(--eg-danger);
+      border-top-color: var(--eg-danger);
+    }}
+    #egdesk-tunnel-loader.egdesk-loader--done .egdesk-spinner {{
+      animation: none;
+      border: none;
+      background: var(--eg-accent-dim);
+      color: var(--eg-success);
+      line-height: 40px;
+      font-size: 1.25rem;
+    }}
+    @keyframes egdesk-spin {{ to {{ transform: rotate(360deg); }} }}
+    .egdesk-loader-title {{
+      margin: 0 0 .35rem;
+      font-size: 1.05rem;
+      font-weight: 600;
+    }}
+  #egdesk-tunnel-status {{
+      margin: 0 0 1.25rem;
+      font-size: .85rem;
+      color: var(--eg-muted);
+      line-height: 1.45;
+      min-height: 2.5em;
+    }}
+    .egdesk-steps {{
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      text-align: left;
+      font-size: .8rem;
+    }}
+    .egdesk-steps li {{
+      display: flex;
+      align-items: center;
+      gap: .6rem;
+      padding: .45rem 0;
+      color: var(--eg-muted);
+      border-top: 1px solid var(--eg-border);
+    }}
+    .egdesk-steps li:first-child {{ border-top: none; }}
+    .egdesk-steps li::before {{
+      content: "";
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--eg-border);
+      flex-shrink: 0;
+    }}
+    .egdesk-steps li.egdesk-step--active {{
+      color: var(--eg-text);
+      font-weight: 500;
+    }}
+    .egdesk-steps li.egdesk-step--active::before {{
+      background: var(--eg-accent);
+      box-shadow: 0 0 0 3px var(--eg-accent-dim);
+    }}
+    .egdesk-steps li.egdesk-step--done {{
+      color: var(--eg-muted);
+    }}
+    .egdesk-steps li.egdesk-step--done::before {{
+      background: var(--eg-success);
+    }}
+    #egdesk-tunnel-content {{
+      flex: 1;
+      display: none;
+      min-height: 0;
+    }}
+    #egdesk-tunnel-content.egdesk-content--visible {{
+      display: block;
+    }}
+    #egdesk-tunnel-content iframe {{
+      width: 100%;
+      height: 100vh;
+      border: 0;
+      display: block;
+      background: #fff;
+    }}
+    .egdesk-error-actions {{
+      margin-top: 1rem;
+    }}
+    .egdesk-error-actions a {{
+      color: var(--eg-accent);
+      font-size: .85rem;
+      text-decoration: none;
+    }}
+    .egdesk-error-actions a:hover {{ text-decoration: underline; }}
   </style>
 </head>
 <body>
@@ -3244,8 +3405,23 @@ def _tunnel_browser_shell_html(
     data-tunnel-id="{tunnel_id}"
     data-tunnel-path="{safe_path}"
     data-bootstrap-url="{bootstrap_url}"></div>
-  <p id="egdesk-tunnel-status">Starting tunnel WebRTC…</p>
-  <div id="egdesk-tunnel-content"></div>
+  <div id="egdesk-tunnel-app">
+    <div id="egdesk-tunnel-loader" aria-live="polite" aria-busy="true">
+      <div class="egdesk-loader-card">
+        <p class="egdesk-brand">EGDesk secure tunnel</p>
+        <div class="egdesk-spinner" aria-hidden="true"></div>
+        <p class="egdesk-loader-title" id="egdesk-tunnel-title">Connecting</p>
+        <p id="egdesk-tunnel-status">Preparing an encrypted session to your workspace…</p>
+        <ul class="egdesk-steps" id="egdesk-tunnel-steps">
+          <li data-step="bootstrap">Establish session</li>
+          <li data-step="webrtc">Open secure link</li>
+          <li data-step="fetch">Load application</li>
+        </ul>
+        <div class="egdesk-error-actions" id="egdesk-tunnel-error-actions" hidden></div>
+      </div>
+    </div>
+    <div id="egdesk-tunnel-content" hidden></div>
+  </div>
   <script src="{script_url}" defer></script>
 </body>
 </html>"""

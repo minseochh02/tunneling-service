@@ -9,12 +9,70 @@
   const tunnelPath = root.dataset.tunnelPath || '/';
   const bootstrapUrl = root.dataset.bootstrapUrl || '';
 
+  const loaderEl = document.getElementById('egdesk-tunnel-loader');
+  const titleEl = document.getElementById('egdesk-tunnel-title');
   const statusEl = document.getElementById('egdesk-tunnel-status');
+  const stepsEl = document.getElementById('egdesk-tunnel-steps');
+  const errorActionsEl = document.getElementById('egdesk-tunnel-error-actions');
   const contentEl = document.getElementById('egdesk-tunnel-content');
 
-  function setStatus(text) {
-    if (statusEl) statusEl.textContent = text;
-    console.log('[egdesk-tunnel]', text);
+  const STEP_ORDER = ['bootstrap', 'webrtc', 'fetch'];
+
+  function setStep(activeKey, detail, title) {
+    if (title && titleEl) titleEl.textContent = title;
+    if (statusEl && detail) statusEl.textContent = detail;
+    if (stepsEl) {
+      const items = stepsEl.querySelectorAll('li[data-step]');
+      let passed = true;
+      for (let i = 0; i < items.length; i++) {
+        const key = items[i].getAttribute('data-step');
+        items[i].classList.remove('egdesk-step--active', 'egdesk-step--done');
+        if (key === activeKey) {
+          items[i].classList.add('egdesk-step--active');
+          passed = false;
+        } else if (passed) {
+          items[i].classList.add('egdesk-step--done');
+        }
+      }
+    }
+    console.log('[egdesk-tunnel]', activeKey, detail || '');
+  }
+
+  function legacyUrl() {
+    const sep = tunnelPath.indexOf('?') >= 0 ? '&' : '?';
+    return tunnelPath + sep + 'egdesk_transport=legacy';
+  }
+
+  function showError(title, detail) {
+    if (loaderEl) {
+      loaderEl.classList.add('egdesk-loader--error');
+      loaderEl.setAttribute('aria-busy', 'false');
+    }
+    if (titleEl) titleEl.textContent = title;
+    if (statusEl) statusEl.textContent = detail;
+    if (errorActionsEl) {
+      errorActionsEl.hidden = false;
+      errorActionsEl.innerHTML =
+        '<a href="' +
+        legacyUrl() +
+        '">Use standard tunnel loading</a>';
+    }
+  }
+
+  function finishLoading() {
+    if (loaderEl) {
+      loaderEl.classList.add('egdesk-loader--done');
+      const spinner = loaderEl.querySelector('.egdesk-spinner');
+      if (spinner) spinner.textContent = '✓';
+      setTimeout(function () {
+        loaderEl.classList.add('egdesk-loader--hidden');
+        loaderEl.setAttribute('aria-busy', 'false');
+      }, 400);
+    }
+    if (contentEl) {
+      contentEl.hidden = false;
+      contentEl.classList.add('egdesk-content--visible');
+    }
   }
 
   function randomId() {
@@ -24,7 +82,7 @@
   async function loadBootstrap() {
     const res = await fetch(bootstrapUrl, { credentials: 'include' });
     if (!res.ok) {
-      throw new Error('bootstrap ' + res.status);
+      throw new Error('Could not start tunnel session (' + res.status + ')');
     }
     return res.json();
   }
@@ -36,7 +94,7 @@
         return;
       }
       ws.onopen = () => resolve();
-      ws.onerror = () => reject(new Error('ws error'));
+      ws.onerror = () => reject(new Error('Signaling connection failed'));
     });
   }
 
@@ -75,7 +133,7 @@
         return;
       }
       if (msg.type === 'relay_error') {
-        setStatus('relay error: ' + (msg.message || msg.code));
+        showError('Connection interrupted', msg.message || msg.code || 'Relay error');
         return;
       }
       if (msg.type !== 'webrtc_signal' || !msg.signal) return;
@@ -104,7 +162,7 @@
     });
 
     await new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('dc timeout')), 120000);
+      const t = setTimeout(() => reject(new Error('Secure link timed out')), 120000);
       dc.onopen = () => {
         clearTimeout(t);
         resolve();
@@ -112,12 +170,12 @@
       pc.onconnectionstatechange = () => {
         if (pc.connectionState === 'failed') {
           clearTimeout(t);
-          reject(new Error('pc failed'));
+          reject(new Error('Peer connection failed'));
         }
       };
     });
 
-  ws.onclose = () => pc.close();
+    ws.onclose = () => pc.close();
 
     return { pc, dc, ws, visitorPeer };
   }
@@ -145,7 +203,7 @@
       const chunks = [];
       let done = false;
       const timer = setTimeout(() => {
-        if (!done) reject(new Error('request timeout'));
+        if (!done) reject(new Error('Application request timed out'));
       }, 300000);
 
       const onMessage = (ev) => {
@@ -198,47 +256,63 @@
     });
   }
 
+  function renderErrorResponse(resp) {
+    finishLoading();
+    if (!contentEl) return;
+    contentEl.innerHTML =
+      '<div style="padding:2rem;font-family:system-ui,sans-serif;max-width:32rem;margin:2rem auto">' +
+      '<h1 style="font-size:1.1rem;margin:0 0 .5rem">Application returned HTTP ' +
+      resp.status_code +
+      '</h1>' +
+      '<p style="color:#5c6b7f;font-size:.9rem">The secure link worked, but the page could not be loaded.</p>' +
+      '<p><a href="' +
+      legacyUrl() +
+      '">Try standard tunnel loading</a></p></div>';
+  }
+
   function renderResponse(resp) {
     const ct = (resp.headers && (resp.headers['content-type'] || resp.headers['Content-Type'])) || '';
     var body = resp.body || '';
     if (resp.status_code >= 400) {
-      contentEl.textContent = 'HTTP ' + resp.status_code + '\n' + body;
+      renderErrorResponse(resp);
       return;
     }
+    finishLoading();
     if (ct.includes('text/html') && contentEl) {
       const iframe = document.createElement('iframe');
-      iframe.style.width = '100%';
-      iframe.style.height = '80vh';
-      iframe.style.border = '0';
+      iframe.title = 'Hosted application';
       iframe.sandbox = 'allow-scripts allow-same-origin allow-forms allow-popups';
       contentEl.innerHTML = '';
       contentEl.appendChild(iframe);
       iframe.srcdoc = body;
-    } else {
+    } else if (contentEl) {
       contentEl.textContent = body;
     }
   }
 
   (async function main() {
     try {
-      setStatus('Loading bootstrap…');
+      setStep('bootstrap', 'Checking tunnel and your workspace…', 'Connecting');
       const bootstrap = await loadBootstrap();
-      setStatus('Connecting WebRTC…');
+      setStep('webrtc', 'Negotiating an encrypted direct link…', 'Securing channel');
       const { dc } = await connectWebRtc(bootstrap);
-      setStatus('Data channel open — fetching ' + tunnelPath);
+      setStep('fetch', 'Requesting your application…', 'Loading');
       const resp = await fetchOverDc(dc, 'GET', tunnelPath, {
         Accept: 'text/html,application/xhtml+xml,*/*',
       });
-      setStatus('Loaded (HTTP ' + resp.status_code + ')');
+      STEP_ORDER.forEach(function (k) {
+        const el = stepsEl && stepsEl.querySelector('[data-step="' + k + '"]');
+        if (el) {
+          el.classList.remove('egdesk-step--active');
+          el.classList.add('egdesk-step--done');
+        }
+      });
       renderResponse(resp);
     } catch (err) {
-      setStatus('Failed: ' + (err && err.message ? err.message : String(err)));
-      if (contentEl) {
-        contentEl.innerHTML =
-          '<p>Tunnel WebRTC connection failed. <a href="' +
-          tunnelPath +
-          '?egdesk_transport=legacy">Try legacy transport</a></p>';
-      }
+      showError(
+        'Could not connect',
+        err && err.message ? err.message : 'An unexpected error occurred.',
+      );
     }
   })();
 })();
