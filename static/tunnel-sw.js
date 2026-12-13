@@ -5,20 +5,46 @@ self.addEventListener('install', function (event) {
   event.waitUntil(self.skipWaiting());
 });
 
-self.addEventListener('activate', function (event) {
-  event.waitUntil(self.clients.claim());
-});
-
 var tunnelPrefix = '';
 var scopeReady = false;
+/** Window client id of the bootstrap shell (holds RTCPeerConnection). */
+var bridgeClientId = '';
+
+function syncPrefixFromScope() {
+  try {
+    var p = new URL(self.registration.scope).pathname.replace(/\/$/, '');
+    if (p) {
+      tunnelPrefix = p;
+      scopeReady = true;
+    }
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+self.addEventListener('activate', function (event) {
+  event.waitUntil(
+    self.clients.claim().then(function () {
+      syncPrefixFromScope();
+    }),
+  );
+});
 
 self.addEventListener('message', function (event) {
   var data = event.data;
   if (!data || typeof data !== 'object') return;
   if (data.type === 'egdesk-tunnel-init') {
-    tunnelPrefix = data.tunnelPrefix || '';
-    scopeReady = Boolean(tunnelPrefix);
+    if (data.tunnelPrefix) {
+      tunnelPrefix = data.tunnelPrefix;
+      scopeReady = Boolean(tunnelPrefix);
+    }
     event.source && event.source.postMessage({ type: 'egdesk-tunnel-init-ack' });
+    return;
+  }
+  if (data.type === 'egdesk-bridge-host' && event.source && event.source.id) {
+    bridgeClientId = event.source.id;
+    syncPrefixFromScope();
+    event.source.postMessage({ type: 'egdesk-bridge-host-ack' });
   }
 });
 
@@ -47,11 +73,26 @@ function tunnelPathFromUrl(url) {
   return rest + q;
 }
 
-async function bridgeFetch(request) {
+async function pickBridgeClient() {
+  if (bridgeClientId) {
+    var pinned = await self.clients.get(bridgeClientId);
+    if (pinned && pinned.url && pathUnderTunnel(pinned.url)) {
+      return pinned;
+    }
+  }
   var clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-  var controller = clients.find(function (c) {
+  var under = clients.filter(function (c) {
     return c.url && pathUnderTunnel(c.url);
   });
+  if (!under.length) return null;
+  var top = under.find(function (c) {
+    return c.frameType === 'top-level';
+  });
+  return top || under[0];
+}
+
+async function bridgeFetch(request) {
+  var controller = await pickBridgeClient();
   if (!controller) {
     return new Response('Tunnel bridge not ready', { status: 503, statusText: 'No bridge' });
   }

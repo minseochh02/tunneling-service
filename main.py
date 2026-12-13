@@ -3280,8 +3280,6 @@ def _tunnel_browser_shell_html(
 
 
 def _should_offer_webrtc_browser_shell(tunnel_id: str, path: str, request: Request) -> bool:
-    if request.cookies.get("egdesk_tunnel_dc") == "1":
-        return False
     if request.query_params.get("egdesk_transport") == "legacy":
         return False
     if request.method != "GET":

@@ -203,18 +203,39 @@
     return window.location.origin + base + rest;
   }
 
+  function normalizePrefix() {
+    return tunnelPrefix.endsWith('/') ? tunnelPrefix.slice(0, -1) : tunnelPrefix;
+  }
+
   async function waitForSwControl(reg) {
     await navigator.serviceWorker.ready;
-    if (navigator.serviceWorker.controller) return;
-    await new Promise((resolve) => {
-      const onChange = () => {
-        if (navigator.serviceWorker.controller) {
-          navigator.serviceWorker.removeEventListener('controllerchange', onChange);
+    if (!navigator.serviceWorker.controller) {
+      await new Promise((resolve) => {
+        const onChange = () => {
+          if (navigator.serviceWorker.controller) {
+            navigator.serviceWorker.removeEventListener('controllerchange', onChange);
+            resolve();
+          }
+        };
+        navigator.serviceWorker.addEventListener('controllerchange', onChange);
+      });
+    }
+    const worker = navigator.serviceWorker.controller || reg.active;
+    if (!worker) {
+      throw new Error('Service worker did not become active');
+    }
+    worker.postMessage({ type: 'egdesk-tunnel-init', tunnelPrefix: normalizePrefix() });
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('Service worker init timed out')), 15000);
+      const onMsg = (ev) => {
+        if (ev.data && ev.data.type === 'egdesk-bridge-host-ack') {
+          clearTimeout(t);
+          navigator.serviceWorker.removeEventListener('message', onMsg);
           resolve();
         }
       };
-      navigator.serviceWorker.addEventListener('controllerchange', onChange);
-      if (reg.active) reg.active.postMessage({ type: 'egdesk-tunnel-init', tunnelPrefix: tunnelPrefix });
+      navigator.serviceWorker.addEventListener('message', onMsg);
+      worker.postMessage({ type: 'egdesk-bridge-host' });
     });
   }
 
@@ -236,12 +257,8 @@
 
       hideProgress();
 
-      document.cookie =
-        'egdesk_tunnel_dc=1; path=' +
-        (tunnelPrefix.endsWith('/') ? tunnelPrefix : tunnelPrefix + '/') +
-        '; max-age=86400; SameSite=Lax';
-
-      // Keep this shell alive (WebRTC DC + SW bridge). App loads in iframe via SW-intercepted fetches.
+      // Bootstrap shell stays top-level forever (do NOT location.replace — that kills RTCPeerConnection).
+      // App HTML/assets load in a same-origin iframe; the SW routes iframe fetches to this window's DC.
       const target = absoluteTunnelUrl(tunnelPath);
       let frameHost = document.getElementById('egdesk-tunnel-content');
       if (!frameHost) {
