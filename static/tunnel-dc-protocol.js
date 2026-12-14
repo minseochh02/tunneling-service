@@ -60,6 +60,11 @@
     return { meta: JSON.parse(meta), payload: payload };
   }
 
+  function egdeskTrace(requestId, hop, detail) {
+    var extra = detail ? ' ' + String(detail) : '';
+    console.log('[egdesk-trace] request_id=' + requestId + ' hop=' + hop + ' t=' + Date.now() + extra);
+  }
+
   function waitDcDrain(dc) {
     return new Promise(function (resolve) {
       if (!dc || dc.bufferedAmount <= BUFFERED_LOW_WATER) {
@@ -102,6 +107,7 @@
       var body = concatChunks(p.chunks);
       clearTimeout(p.timer);
       delete this.pending[id];
+      egdeskTrace(id, 'dc_response_complete', 'status=' + (p.status || 200) + ' body_bytes=' + body.byteLength);
       p.resolve({
         status_code: p.status || 200,
         headers: p.headers || {},
@@ -151,11 +157,31 @@
     return out;
   }
 
+  TunnelDcMux.prototype.rejectAllPending = function (reason) {
+    var msg = reason || 'data channel closed';
+    var ids = Object.keys(this.pending);
+    for (var i = 0; i < ids.length; i++) {
+      var id = ids[i];
+      var p = this.pending[id];
+      if (!p) continue;
+      clearTimeout(p.timer);
+      delete this.pending[id];
+      egdeskTrace(id, 'dc_rejected', 'reason=' + msg);
+      p.reject(new Error(msg));
+    }
+  };
+
   TunnelDcMux.prototype.httpFetch = function (spec) {
     var self = this;
     var id = spec.request_id || 'br_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
     var dc = this.dc;
     return new Promise(function (resolve, reject) {
+      if (!dc || dc.readyState !== 'open') {
+        egdeskTrace(id, 'dc_rejected', 'reason=not_open state=' + (dc ? dc.readyState : 'none'));
+        reject(new Error('data channel not open'));
+        return;
+      }
+
       var timer = setTimeout(function () {
         console.warn(
           '[egdesk-dc] request timeout',
@@ -164,6 +190,7 @@
           spec.path || '/',
         );
         delete self.pending[id];
+        egdeskTrace(id, 'dc_rejected', 'reason=request_timeout');
         reject(new Error('request timeout'));
       }, spec.timeoutMs || 300000);
       self.pending[id] = { resolve: resolve, reject: reject, timer: timer, chunks: [] };
@@ -193,7 +220,17 @@
         'body_length=' + bodyLen,
       );
 
-      dc.send(JSON.stringify(meta));
+      try {
+        dc.send(JSON.stringify(meta));
+        egdeskTrace(id, 'dc_sent', meta.method + ' ' + (meta.path || '/'));
+      } catch (sendErr) {
+        clearTimeout(timer);
+        delete self.pending[id];
+        var sendMsg = sendErr && sendErr.message ? sendErr.message : String(sendErr);
+        egdeskTrace(id, 'dc_rejected', 'reason=send_failed ' + sendMsg);
+        reject(sendErr instanceof Error ? sendErr : new Error(sendMsg));
+        return;
+      }
 
       var body = spec.body;
       if (!bodyLen) return;
@@ -204,6 +241,9 @@
         for (var off = 0; off < u8.length; off += self.chunkSize) {
           await waitDcDrain(dc);
           if (dc.readyState !== 'open') {
+            clearTimeout(timer);
+            delete self.pending[id];
+            egdeskTrace(id, 'dc_rejected', 'reason=dc_closed_during_body');
             reject(new Error('dc closed'));
             return;
           }
@@ -220,6 +260,9 @@
         }
       })().catch(function (err) {
         console.warn('[egdesk-dc] request body send failed', id, err && err.message ? err.message : err);
+        clearTimeout(timer);
+        delete self.pending[id];
+        egdeskTrace(id, 'dc_rejected', 'reason=body_send_failed');
         reject(err);
       });
     });
@@ -231,13 +274,30 @@
       self.handleMessage(ev.data);
     };
     this.dc.addEventListener('message', this._onMessage);
+    this._onClose = function () {
+      var n = Object.keys(self.pending).length;
+      if (n) {
+        console.warn('[egdesk-dc] channel closed — rejecting ' + n + ' pending request(s)');
+      }
+      self.rejectAllPending('data channel closed');
+    };
+    this._onError = function () {
+      console.warn('[egdesk-dc] channel error — rejecting pending request(s)');
+      self.rejectAllPending('data channel error');
+    };
+    this.dc.addEventListener('close', this._onClose);
+    this.dc.addEventListener('error', this._onError);
   };
 
   TunnelDcMux.prototype.detach = function () {
     if (this._onMessage) this.dc.removeEventListener('message', this._onMessage);
+    if (this._onClose) this.dc.removeEventListener('close', this._onClose);
+    if (this._onError) this.dc.removeEventListener('error', this._onError);
+    this.rejectAllPending('mux detached');
   };
 
   root.TunnelDcProtocol = {
+    egdeskTrace: egdeskTrace,
     MAGIC: MAGIC,
     CHUNK_MIN: CHUNK_MIN,
     CHUNK_MAX: CHUNK_MAX,

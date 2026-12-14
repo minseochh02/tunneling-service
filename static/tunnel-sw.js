@@ -154,6 +154,11 @@ function networkFetch(request) {
   return fetch(request);
 }
 
+function egdeskTrace(requestId, hop, detail) {
+  var extra = detail ? ' ' + String(detail) : '';
+  console.log('[egdesk-trace] request_id=' + requestId + ' hop=' + hop + ' t=' + Date.now() + extra);
+}
+
 function bridgeFailureResponse(request, err, reason) {
   var msg = err && err.message ? err.message : String(err);
   return new Response(
@@ -228,8 +233,18 @@ function bridgeFetch(request, timeoutMs) {
           if (!msg || done) return;
           if (msg.type === 'egdesk-fetch-response') {
             var headers = new Headers(msg.headers || {});
+            egdeskTrace(
+              msg.bridgeReqId || bridgeReqId,
+              'sw_response_complete',
+              'status=' + (msg.status || 200),
+            );
             finish(null, new Response(msg.body, { status: msg.status || 200, headers: headers }));
           } else if (msg.type === 'egdesk-fetch-error') {
+            egdeskTrace(
+              msg.bridgeReqId || '',
+              'sw_response_complete',
+              'error=' + (msg.message || 'fetch failed'),
+            );
             console.warn(
               '[egdesk-sw] bridge error',
               request.method,
@@ -264,6 +279,8 @@ function bridgeFetch(request, timeoutMs) {
               Date.now().toString(36);
             var tunnelPath = tunnelPathFromUrl(request.url);
             var bodyLen = bodyBuf ? bodyBuf.byteLength : 0;
+            var swReceivedAt = Date.now();
+            egdeskTrace(bridgeReqId, 'sw_received', request.method + ' ' + tunnelPath);
             console.log(
               '[egdesk-sw] bridge',
               bridgeReqId,
@@ -280,6 +297,7 @@ function bridgeFetch(request, timeoutMs) {
                 method: request.method,
                 headers: headers,
                 body: bodyBuf,
+                sw_received_at: swReceivedAt,
               },
               [channel.port2],
             );

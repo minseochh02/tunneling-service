@@ -211,6 +211,12 @@
       const bodyLen =
         bodyBuf && bodyBuf.byteLength !== undefined ? bodyBuf.byteLength : bodyBuf ? bodyBuf.size || 0 : 0;
       const t0 = Date.now();
+      const trace = window.TunnelDcProtocol && window.TunnelDcProtocol.egdeskTrace;
+      if (trace) {
+        var swLag =
+          typeof data.sw_received_at === 'number' ? ' sw_lag_ms=' + (t0 - data.sw_received_at) : '';
+        trace(bridgeReqId, 'shell_received', method + ' ' + reqPath + swLag);
+      }
       console.log('[egdesk-bridge] fetch', bridgeReqId, method, reqPath, 'body_len=' + bodyLen);
 
       try {
