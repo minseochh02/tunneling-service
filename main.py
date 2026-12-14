@@ -1343,6 +1343,54 @@ def verify_ownership(request: Request, server_data: dict) -> tuple[bool, str | N
     
     return False, "Your IP does not match the server owner's IP. If you're the owner, please re-register to update ownership."
 
+def _tunnel_static_js_response(filename: str, *, service_worker_allowed: str | None = None) -> Response:
+    import pathlib
+
+    here = pathlib.Path(__file__).resolve().parent
+    js_path = here / "static" / filename
+    if not js_path.is_file():
+        return JSONResponse(status_code=404, content={"error": "not_found"})
+    headers = {"cache-control": "public, max-age=300"}
+    if service_worker_allowed:
+        headers["service-worker-allowed"] = service_worker_allowed
+    return Response(
+        content=js_path.read_text(encoding="utf-8"),
+        media_type="application/javascript",
+        headers=headers,
+    )
+
+
+async def try_serve_tunnel_gateway_path(
+    path: str, request: Request, *, tunnel_id: str | None = None
+) -> Response | None:
+    """Serve WebRTC shell assets on custom domains (not registered on the FastAPI app router)."""
+    import re
+
+    norm = (path or "").lstrip("/")
+    if norm == "static/tunnel-dc-protocol.js":
+        return _tunnel_static_js_response("tunnel-dc-protocol.js")
+    if norm == "static/tunnel-browser-client.js":
+        return _tunnel_static_js_response("tunnel-browser-client.js")
+    m_sw = re.match(r"^t/([^/]+)/egdesk-tunnel-sw\.js$", norm)
+    if m_sw:
+        tid = m_sw.group(1)
+        if tunnel_id and tid != tunnel_id:
+            return JSONResponse(status_code=404, content={"error": "not_found"})
+        return _tunnel_static_js_response(
+            "tunnel-sw.js",
+            service_worker_allowed="/",
+        )
+    m_boot = re.match(r"^t/([^/]+)/webrtc-bootstrap$", norm)
+    if m_boot and request.method == "GET":
+        tid = m_boot.group(1)
+        if tunnel_id and tid != tunnel_id:
+            return JSONResponse(status_code=404, content={"error": "not_found"})
+        return await tunnel_webrtc_bootstrap(
+            tid, request, session=request.query_params.get("session")
+        )
+    return None
+
+
 async def route_custom_domain_request(path: str, request: Request):
     """Route a request whose Host header is a configured custom domain."""
     host = normalize_host(request.headers.get("host"))
@@ -1356,6 +1404,10 @@ async def route_custom_domain_request(path: str, request: Request):
             status_code=404,
             content={"error": f"Domain '{host}' is not configured"},
         )
+
+    gateway_asset = await try_serve_tunnel_gateway_path(path, request, tunnel_id=tunnel_id)
+    if gateway_asset is not None:
+        return gateway_asset
 
     # Visitor OAuth runs on the gateway — must work when the desktop tunnel is offline.
     # Also accept /t/{id}/visitor-auth/... on a custom domain; the host already names the tunnel.
@@ -3224,12 +3276,17 @@ def _tunnel_browser_shell_html(
     tunnel_path: str,
     request_host: str,
     session_id: str,
+    *,
+    tunnel_prefix: str | None = None,
 ) -> str:
+    norm_host = normalize_host(request_host)
+    is_custom_domain = bool(norm_host and norm_host not in PRIMARY_DOMAINS)
+    if tunnel_prefix is None:
+        tunnel_prefix = "/" if is_custom_domain else f"/t/{tunnel_id}"
     bootstrap_url = f"https://{request_host}/t/{tunnel_id}/webrtc-bootstrap?session={session_id}"
     protocol_url = f"https://{request_host}/static/tunnel-dc-protocol.js"
     script_url = f"https://{request_host}/static/tunnel-browser-client.js"
     sw_url = f"https://{request_host}/t/{tunnel_id}/egdesk-tunnel-sw.js"
-    tunnel_prefix = f"/t/{tunnel_id}"
     safe_path = tunnel_path if tunnel_path.startswith("/") else f"/{tunnel_path}"
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -3300,50 +3357,20 @@ def _should_offer_webrtc_browser_shell(tunnel_id: str, path: str, request: Reque
 
 @app.get("/static/tunnel-dc-protocol.js")
 async def tunnel_dc_protocol_js():
-    import pathlib
-
-    here = pathlib.Path(__file__).resolve().parent
-    js_path = here / "static" / "tunnel-dc-protocol.js"
-    if not js_path.is_file():
-        return JSONResponse(status_code=404, content={"error": "not_found"})
-    return Response(
-        content=js_path.read_text(encoding="utf-8"),
-        media_type="application/javascript",
-        headers={"cache-control": "public, max-age=300"},
-    )
+    return _tunnel_static_js_response("tunnel-dc-protocol.js")
 
 
 @app.get("/t/{tunnel_id}/egdesk-tunnel-sw.js")
 async def tunnel_service_worker_js(tunnel_id: str):
-    import pathlib
-
-    here = pathlib.Path(__file__).resolve().parent
-    js_path = here / "static" / "tunnel-sw.js"
-    if not js_path.is_file():
-        return JSONResponse(status_code=404, content={"error": "not_found"})
-    return Response(
-        content=js_path.read_text(encoding="utf-8"),
-        media_type="application/javascript",
-        headers={
-            "cache-control": "public, max-age=300",
-            "service-worker-allowed": f"/t/{tunnel_id}/",
-        },
+    return _tunnel_static_js_response(
+        "tunnel-sw.js",
+        service_worker_allowed=f"/t/{tunnel_id}/",
     )
 
 
 @app.get("/static/tunnel-browser-client.js")
 async def tunnel_browser_client_js():
-    import pathlib
-
-    here = pathlib.Path(__file__).resolve().parent
-    js_path = here / "static" / "tunnel-browser-client.js"
-    if not js_path.is_file():
-        return JSONResponse(status_code=404, content={"error": "not_found"})
-    return Response(
-        content=js_path.read_text(encoding="utf-8"),
-        media_type="application/javascript",
-        headers={"cache-control": "public, max-age=300"},
-    )
+    return _tunnel_static_js_response("tunnel-browser-client.js")
 
 
 @app.get("/t/{tunnel_id}/webrtc-bootstrap")
@@ -3985,7 +4012,16 @@ async def _handle_tunnel_request(
         rel_path = "/" + path if path else "/"
         if request.url.query and request.query_params.get("egdesk_transport") != "legacy":
             rel_path += "?" + str(request.url.query)
-        html = _tunnel_browser_shell_html(tunnel_id, rel_path, host, sess.session_id)
+        shell_host = normalize_host(host) or host
+        is_custom_shell = shell_host not in PRIMARY_DOMAINS
+        shell_prefix = "/" if is_custom_shell else f"/t/{tunnel_id}"
+        html = _tunnel_browser_shell_html(
+            tunnel_id,
+            rel_path,
+            host,
+            sess.session_id,
+            tunnel_prefix=shell_prefix,
+        )
         response = HTMLResponse(content=html, status_code=200)
         response.set_cookie(
             key=f"egdesk_visitor_{tunnel_id}",
@@ -3994,7 +4030,7 @@ async def _handle_tunnel_request(
             secure=True,
             samesite="lax",
             max_age=3600,
-            path=f"/t/{tunnel_id}",
+            path="/" if is_custom_shell else f"/t/{tunnel_id}",
         )
         print(f"🌐 WebRTC browser shell tunnel={tunnel_id} path=/{path} session={sess.session_id}")
         return response

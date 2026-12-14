@@ -203,6 +203,7 @@
 
       const headers = data.headers || {};
       headers['x-forwarded-host'] = window.location.host;
+      headers['x-egdesk-tunnel-bridge'] = '1';
       const bridgeReqId = data.bridgeReqId || '';
       const method = data.method || 'GET';
       const reqPath = data.path || '/';
