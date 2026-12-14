@@ -60,6 +60,34 @@
     return { meta: JSON.parse(meta), payload: payload };
   }
 
+  var DC_LABEL_API = 'egdesk-api';
+  var DC_LABEL_ASSETS = 'egdesk-assets';
+
+  /**
+   * Pick visitor SCTP lane: API (mutating + /api/*) vs assets (/_next/static, file extensions).
+   * @returns {string} DC label
+   */
+  function pickTunnelDcLabel(method, path) {
+    var m = (method || 'GET').toUpperCase();
+    if (m !== 'GET' && m !== 'HEAD') {
+      return DC_LABEL_API;
+    }
+    var p = (path || '').split('?')[0];
+    if (/\/api\//.test(p)) {
+      return DC_LABEL_API;
+    }
+    if (p.indexOf('__') >= 0) {
+      return DC_LABEL_API;
+    }
+    if (p.indexOf('/_next/static/') >= 0) {
+      return DC_LABEL_ASSETS;
+    }
+    if (/\.(woff2?|js|css|map|png|jpe?g|webp|svg|gif|ico)(\?|$)/i.test(p)) {
+      return DC_LABEL_ASSETS;
+    }
+    return DC_LABEL_API;
+  }
+
   function egdeskTrace(requestId, hop, detail) {
     var extra = detail ? ' ' + String(detail) : '';
     console.log('[egdesk-trace] request_id=' + requestId + ' hop=' + hop + ' t=' + Date.now() + extra);
@@ -298,6 +326,9 @@
 
   root.TunnelDcProtocol = {
     egdeskTrace: egdeskTrace,
+    DC_LABEL_API: DC_LABEL_API,
+    DC_LABEL_ASSETS: DC_LABEL_ASSETS,
+    pickTunnelDcLabel: pickTunnelDcLabel,
     MAGIC: MAGIC,
     CHUNK_MIN: CHUNK_MIN,
     CHUNK_MAX: CHUNK_MAX,

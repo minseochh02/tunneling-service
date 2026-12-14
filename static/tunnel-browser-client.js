@@ -58,9 +58,28 @@
     ws.send(JSON.stringify({ type: 'webrtc_signal', signal: signal }));
   }
 
-  async function connectWebRtc(bootstrap) {
+  function waitDcOpen(dc, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      if (dc.readyState === 'open') {
+        resolve();
+        return;
+      }
+      const t = setTimeout(() => reject(new Error('Secure link timed out')), timeoutMs);
+      dc.onopen = () => {
+        clearTimeout(t);
+        resolve();
+      };
+      dc.onerror = () => {
+        clearTimeout(t);
+        reject(new Error('Data channel failed'));
+      };
+    });
+  }
+
+  async function connectWebRtc(bootstrap, dcLabels) {
     const pc = new RTCPeerConnection({ iceServers: bootstrap.ice_servers || [] });
-    const dc = pc.createDataChannel('egdesk-tunnel', { ordered: true });
+    const apiDc = pc.createDataChannel(dcLabels.api, { ordered: true });
+    const assetsDc = pc.createDataChannel(dcLabels.assets, { ordered: true });
     const visitorPeer = bootstrap.visitor_peer_id;
     const providerDevice = bootstrap.provider_device_id;
 
@@ -117,23 +136,11 @@
       sdp: { type: offer.type, sdp: offer.sdp },
     });
 
-    await new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('Secure link timed out')), 120000);
-      dc.onopen = () => {
-        clearTimeout(t);
-        resolve();
-      };
-      pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'failed') {
-          clearTimeout(t);
-          reject(new Error('Peer connection failed'));
-        }
-      };
-    });
+    await Promise.all([waitDcOpen(apiDc, 120000), waitDcOpen(assetsDc, 120000)]);
 
     ws.onclose = () => pc.close();
 
-    return { dc, pc };
+    return { apiDc, assetsDc, pc };
   }
 
   function postToSw(worker, payload) {
@@ -150,7 +157,11 @@
   }
 
   function wireDcSwLifecycle(worker, dc, pc) {
-    const markClosed = () => notifySwDcState(worker, false);
+    const markClosed = () => {
+      const apiOpen =
+        shellSession.apiDc && shellSession.apiDc.readyState === 'open';
+      notifySwDcState(worker, apiOpen);
+    };
     dc.addEventListener('close', markClosed);
     dc.addEventListener('error', markClosed);
     pc.addEventListener('connectionstatechange', () => {
@@ -172,7 +183,7 @@
     return reg;
   }
 
-  function initSwBridge(reg, mux) {
+  function initSwBridge(reg, muxByLabel, pickTunnelDcLabel) {
     const prefix = tunnelPrefix.endsWith('/') ? tunnelPrefix.slice(0, -1) : tunnelPrefix;
 
     function bindWorker(worker) {
@@ -191,7 +202,7 @@
       if (!data || typeof data !== 'object') return;
 
       if (data.type === 'egdesk-sw-activate') {
-        if (shellSession.dc && shellSession.dc.readyState === 'open') {
+        if (shellSession.apiDc && shellSession.apiDc.readyState === 'open') {
           void shellSession.reregisterSwBridge();
         }
         return;
@@ -217,7 +228,26 @@
           typeof data.sw_received_at === 'number' ? ' sw_lag_ms=' + (t0 - data.sw_received_at) : '';
         trace(bridgeReqId, 'shell_received', method + ' ' + reqPath + swLag);
       }
-      console.log('[egdesk-bridge] fetch', bridgeReqId, method, reqPath, 'body_len=' + bodyLen);
+
+      const dcLabel = pickTunnelDcLabel(method, reqPath);
+      const mux = muxByLabel[dcLabel] || muxByLabel['egdesk-api'];
+      if (!mux) {
+        port.postMessage({
+          type: 'egdesk-fetch-error',
+          bridgeReqId: bridgeReqId,
+          message: 'tunnel mux not ready',
+        });
+        return;
+      }
+
+      console.log(
+        '[egdesk-bridge] fetch',
+        bridgeReqId,
+        method,
+        reqPath,
+        'lane=' + dcLabel,
+        'body_len=' + bodyLen,
+      );
 
       try {
         const resp = await mux.httpFetch({
@@ -309,12 +339,13 @@
   }
 
   const shellSession = {
-    dc: null,
+    apiDc: null,
+    assetsDc: null,
     pc: null,
     reg: null,
     async reregisterSwBridge() {
       const worker = navigator.serviceWorker.controller || this.reg?.active;
-      if (!worker || !this.dc || this.dc.readyState !== 'open') return;
+      if (!worker || !this.apiDc || this.apiDc.readyState !== 'open') return;
       worker.postMessage({ type: 'egdesk-tunnel-init', tunnelPrefix: normalizePrefix() });
       worker.postMessage({ type: 'egdesk-bridge-host' });
       notifySwDcState(worker, true);
@@ -329,35 +360,46 @@
         throw new Error('Tunnel protocol script failed to load');
       }
 
+      const dcLabels = {
+        api: Proto.DC_LABEL_API || 'egdesk-api',
+        assets: Proto.DC_LABEL_ASSETS || 'egdesk-assets',
+      };
+
       const bootstrap = await loadBootstrap();
       const reg = await registerServiceWorker();
-      const { dc, pc } = await connectWebRtc(bootstrap);
-      shellSession.dc = dc;
+      const { apiDc, assetsDc, pc } = await connectWebRtc(bootstrap, dcLabels);
+      shellSession.apiDc = apiDc;
+      shellSession.assetsDc = assetsDc;
       shellSession.pc = pc;
       shellSession.reg = reg;
 
-      const mux = new Proto.TunnelDcMux(dc);
-      mux.attach();
-      initSwBridge(reg, mux);
+      const muxApi = new Proto.TunnelDcMux(apiDc);
+      const muxAssets = new Proto.TunnelDcMux(assetsDc);
+      muxApi.attach();
+      muxAssets.attach();
+      const muxByLabel = {};
+      muxByLabel[dcLabels.api] = muxApi;
+      muxByLabel[dcLabels.assets] = muxAssets;
+
+      initSwBridge(reg, muxByLabel, Proto.pickTunnelDcLabel);
       await waitForSwControl(reg);
 
       const swWorker = navigator.serviceWorker.controller || reg.active;
-      wireDcSwLifecycle(swWorker, dc, pc);
-      notifySwDcState(swWorker, dc.readyState === 'open');
+      wireDcSwLifecycle(swWorker, apiDc, pc);
+      wireDcSwLifecycle(swWorker, assetsDc, pc);
+      notifySwDcState(swWorker, apiDc.readyState === 'open');
 
       if (shellSession._dcHeartbeat) {
         clearInterval(shellSession._dcHeartbeat);
       }
       shellSession._dcHeartbeat = setInterval(function () {
-        if (dc.readyState !== 'open') return;
+        if (!shellSession.apiDc || shellSession.apiDc.readyState !== 'open') return;
         var worker = navigator.serviceWorker.controller || shellSession.reg?.active;
         notifySwDcState(worker, true);
       }, 3000);
 
       hideProgress();
 
-      // Bootstrap shell stays top-level forever (do NOT location.replace — that kills RTCPeerConnection).
-      // App HTML/assets load in a same-origin iframe; the SW routes iframe fetches to this window's DC.
       const target = absoluteTunnelUrl(tunnelPath);
       let frameHost = document.getElementById('egdesk-tunnel-content');
       if (!frameHost) {

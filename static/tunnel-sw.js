@@ -16,6 +16,9 @@ var bridgeDcOpen = false;
 var BRIDGE_REPLY_MS = 12000;
 var BRIDGE_REPLY_POST_MS = 120000;
 
+/** Content-hashed Next static chunks — safe to cache across reloads (no WebRTC re-fetch). */
+var NEXT_STATIC_CACHE = 'egdesk-tunnel-next-static-v1';
+
 function syncPrefixFromScope() {
   try {
     var p = new URL(self.registration.scope).pathname.replace(/\/$/, '');
@@ -108,6 +111,12 @@ function isEgdeskMcpProxyPath(tunnelPath) {
 }
 
 /** Safe to fall back to gateway WSS when browser↔provider DC bridge is down. */
+function isNextStaticTunnelPath(tunnelPath) {
+  if (!tunnelPath || typeof tunnelPath !== 'string') return false;
+  var pathOnly = tunnelPath.split('?')[0];
+  return pathOnly.indexOf('/_next/static/') >= 0;
+}
+
 function isStaticLegacyFallbackPath(tunnelPath) {
   if (!tunnelPath || typeof tunnelPath !== 'string') return false;
   var pathOnly = tunnelPath.split('?')[0].toLowerCase();
@@ -310,6 +319,37 @@ function bridgeFetch(request, timeoutMs) {
   });
 }
 
+async function cachedOrBridgeFetch(request, timeoutMs) {
+  var tunnelPath = tunnelPathFromUrl(request.url);
+  if (request.method === 'GET' && isNextStaticTunnelPath(tunnelPath)) {
+    try {
+      var cache = await caches.open(NEXT_STATIC_CACHE);
+      var hit = await cache.match(request);
+      if (hit) {
+        return hit;
+      }
+    } catch (_) {
+      /* Cache API unavailable */
+    }
+  }
+
+  var response = await bridgeFetch(request, timeoutMs);
+  if (
+    request.method === 'GET' &&
+    isNextStaticTunnelPath(tunnelPath) &&
+    response &&
+    response.ok
+  ) {
+    try {
+      var cacheStore = await caches.open(NEXT_STATIC_CACHE);
+      await cacheStore.put(request, response.clone());
+    } catch (_) {
+      /* ignore quota / opaque errors */
+    }
+  }
+  return response;
+}
+
 async function handleTunnelFetch(event) {
   var tunnelPath = tunnelPathFromUrl(event.request.url);
 
@@ -344,7 +384,7 @@ async function handleTunnelFetch(event) {
       ? BRIDGE_REPLY_MS
       : BRIDGE_REPLY_POST_MS;
   try {
-    return await bridgeFetch(event.request, bridgeMs);
+    return await cachedOrBridgeFetch(event.request, bridgeMs);
   } catch (err) {
     console.warn(
       '[egdesk-sw] bridge failed',
