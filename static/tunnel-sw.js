@@ -310,22 +310,11 @@ function bridgeFetch(request, timeoutMs) {
   });
 }
 
-/** Hosted Next assets: use gateway WSS (fast, parallel). WebRTC DC is for HTML/API. */
-function isHostedAppApiPath(tunnelPath) {
-  if (!tunnelPath || typeof tunnelPath !== 'string') return false;
-  var pathOnly = tunnelPath.split('?')[0];
-  return /^\/p\/[^/]+\/api\//.test(pathOnly);
-}
-
 async function handleTunnelFetch(event) {
   var tunnelPath = tunnelPathFromUrl(event.request.url);
 
   if (await isTopLevelDocumentNavigation(event)) {
     bridgeDcOpen = false;
-    return networkFetch(event.request);
-  }
-
-  if (isStaticLegacyFallbackPath(tunnelPath)) {
     return networkFetch(event.request);
   }
 
@@ -366,12 +355,11 @@ async function handleTunnelFetch(event) {
     if (isEgdeskMcpProxyPath(tunnelPath)) {
       return bridgeFailureResponse(event.request, err, 'proxy_bridge_failed');
     }
-    if (isHostedAppApiPath(tunnelPath)) {
+    if (isStaticLegacyFallbackPath(tunnelPath)) {
       console.warn(
-        '[egdesk-sw] hosted API → gateway WSS fallback',
+        '[egdesk-sw] static asset → gateway WSS fallback',
         event.request.method,
         tunnelPath,
-        err && err.message ? err.message : err,
       );
       return networkFetch(event.request);
     }
