@@ -10,6 +10,8 @@
   const bootstrapUrl = root.dataset.bootstrapUrl || '';
   const swUrl = root.dataset.swUrl || '';
   const tunnelPrefix = root.dataset.tunnelPrefix || '';
+  /** Dual SCTP lanes require matching multi-DC EGDesk desktop; default single `egdesk-tunnel`. */
+  const dualDc = root.dataset.dualDc === '1';
 
   const progressEl = document.getElementById('egdesk-tunnel-progress');
   const errorEl = document.getElementById('egdesk-tunnel-error');
@@ -76,10 +78,19 @@
     });
   }
 
-  async function connectWebRtc(bootstrap, dcLabels) {
+  async function connectWebRtc(bootstrap, dcLabels, useDualDc) {
     const pc = new RTCPeerConnection({ iceServers: bootstrap.ice_servers || [] });
-    const apiDc = pc.createDataChannel(dcLabels.api, { ordered: true });
-    const assetsDc = pc.createDataChannel(dcLabels.assets, { ordered: true });
+    let apiDc;
+    let assetsDc;
+    if (useDualDc) {
+      apiDc = pc.createDataChannel(dcLabels.api, { ordered: true });
+      assetsDc = pc.createDataChannel(dcLabels.assets, { ordered: true });
+    } else {
+      const legacyLabel = dcLabels.legacy || 'egdesk-tunnel';
+      apiDc = pc.createDataChannel(legacyLabel, { ordered: true });
+      assetsDc = apiDc;
+      console.log('[egdesk-bridge] single data channel', legacyLabel);
+    }
     const visitorPeer = bootstrap.visitor_peer_id;
     const providerDevice = bootstrap.provider_device_id;
 
@@ -136,11 +147,40 @@
       sdp: { type: offer.type, sdp: offer.sdp },
     });
 
-    await Promise.all([waitDcOpen(apiDc, 120000), waitDcOpen(assetsDc, 120000)]);
+    if (useDualDc) {
+      await Promise.all([waitDcOpen(apiDc, 120000), waitDcOpen(assetsDc, 120000)]);
+    } else {
+      await waitDcOpen(apiDc, 120000);
+    }
 
     ws.onclose = () => pc.close();
 
-    return { apiDc, assetsDc, pc };
+    return { apiDc, assetsDc, pc, dualDc: useDualDc };
+  }
+
+  function activeSwWorker() {
+    return navigator.serviceWorker.controller || shellSession.reg?.active || null;
+  }
+
+  function postBridgeHostToSw(worker) {
+    if (!worker) {
+      return Promise.resolve(false);
+    }
+    return new Promise((resolve) => {
+      const t = setTimeout(() => {
+        navigator.serviceWorker.removeEventListener('message', onMsg);
+        resolve(false);
+      }, 8000);
+      const onMsg = (ev) => {
+        if (ev.data && ev.data.type === 'egdesk-bridge-host-ack') {
+          clearTimeout(t);
+          navigator.serviceWorker.removeEventListener('message', onMsg);
+          resolve(true);
+        }
+      };
+      navigator.serviceWorker.addEventListener('message', onMsg);
+      worker.postMessage({ type: 'egdesk-bridge-host' });
+    });
   }
 
   function postToSw(worker, payload) {
@@ -156,11 +196,10 @@
     postToSw(worker, { type: 'egdesk-bridge-dc', open: !!open });
   }
 
-  function wireDcSwLifecycle(worker, dc, pc) {
+  function wireDcSwLifecycle(dc, pc) {
     const markClosed = () => {
-      const apiOpen =
-        shellSession.apiDc && shellSession.apiDc.readyState === 'open';
-      notifySwDcState(worker, apiOpen);
+      const apiOpen = shellSession.apiDc && shellSession.apiDc.readyState === 'open';
+      notifySwDcState(activeSwWorker(), apiOpen);
     };
     dc.addEventListener('close', markClosed);
     dc.addEventListener('error', markClosed);
@@ -194,7 +233,11 @@
       bindWorker(reg.active);
     }
     reg.addEventListener('controllerchange', () => {
-      if (reg.active) bindWorker(reg.active);
+      if (shellSession.apiDc && shellSession.apiDc.readyState === 'open') {
+        void shellSession.reregisterSwBridge('controllerchange');
+      } else if (reg.active) {
+        bindWorker(reg.active);
+      }
     });
 
     navigator.serviceWorker.addEventListener('message', async (ev) => {
@@ -203,7 +246,7 @@
 
       if (data.type === 'egdesk-sw-activate') {
         if (shellSession.apiDc && shellSession.apiDc.readyState === 'open') {
-          void shellSession.reregisterSwBridge();
+          void shellSession.reregisterSwBridge('sw-activate');
         }
         return;
       }
@@ -249,6 +292,9 @@
         'body_len=' + bodyLen,
       );
 
+      const mU = (method || 'GET').toUpperCase();
+      const dcTimeoutMs = mU === 'GET' || mU === 'HEAD' ? 11000 : 118000;
+
       try {
         const resp = await mux.httpFetch({
           request_id: bridgeReqId || undefined,
@@ -257,6 +303,7 @@
           headers: headers,
           body: bodyBuf || undefined,
           tunnel_id: tunnelId || undefined,
+          timeoutMs: dcTimeoutMs,
         });
         console.log(
           '[egdesk-bridge] ok',
@@ -343,13 +390,20 @@
     assetsDc: null,
     pc: null,
     reg: null,
-    async reregisterSwBridge() {
-      const worker = navigator.serviceWorker.controller || this.reg?.active;
-      if (!worker || !this.apiDc || this.apiDc.readyState !== 'open') return;
+    async reregisterSwBridge(reason) {
+      const worker = activeSwWorker();
+      if (!worker || !this.apiDc || this.apiDc.readyState !== 'open') {
+        console.warn('[egdesk-bridge] skip reregister', reason || '', 'dc_open=false');
+        return;
+      }
       worker.postMessage({ type: 'egdesk-tunnel-init', tunnelPrefix: normalizePrefix() });
-      worker.postMessage({ type: 'egdesk-bridge-host' });
+      const ack = await postBridgeHostToSw(worker);
       notifySwDcState(worker, true);
-      console.log('[egdesk-bridge] re-registered shell with service worker after SW activate');
+      console.log(
+        '[egdesk-bridge] re-registered shell with SW',
+        reason || 'unknown',
+        'bridge_host_ack=' + ack,
+      );
     },
   };
 
@@ -363,39 +417,48 @@
       const dcLabels = {
         api: Proto.DC_LABEL_API || 'egdesk-api',
         assets: Proto.DC_LABEL_ASSETS || 'egdesk-assets',
+        legacy: Proto.DC_LABEL_LEGACY || 'egdesk-tunnel',
       };
 
       const bootstrap = await loadBootstrap();
       const reg = await registerServiceWorker();
-      const { apiDc, assetsDc, pc } = await connectWebRtc(bootstrap, dcLabels);
+      const { apiDc, assetsDc, pc } = await connectWebRtc(bootstrap, dcLabels, dualDc);
       shellSession.apiDc = apiDc;
       shellSession.assetsDc = assetsDc;
       shellSession.pc = pc;
       shellSession.reg = reg;
 
-      const muxApi = new Proto.TunnelDcMux(apiDc);
-      const muxAssets = new Proto.TunnelDcMux(assetsDc);
-      muxApi.attach();
-      muxAssets.attach();
       const muxByLabel = {};
-      muxByLabel[dcLabels.api] = muxApi;
-      muxByLabel[dcLabels.assets] = muxAssets;
+      if (dualDc) {
+        const muxApi = new Proto.TunnelDcMux(apiDc);
+        const muxAssets = new Proto.TunnelDcMux(assetsDc);
+        muxApi.attach();
+        muxAssets.attach();
+        muxByLabel[dcLabels.api] = muxApi;
+        muxByLabel[dcLabels.assets] = muxAssets;
+      } else {
+        const mux = new Proto.TunnelDcMux(apiDc);
+        mux.attach();
+        muxByLabel[dcLabels.api] = mux;
+        muxByLabel[dcLabels.assets] = mux;
+        muxByLabel[dcLabels.legacy] = mux;
+      }
 
       initSwBridge(reg, muxByLabel, Proto.pickTunnelDcLabel);
       await waitForSwControl(reg);
 
-      const swWorker = navigator.serviceWorker.controller || reg.active;
-      wireDcSwLifecycle(swWorker, apiDc, pc);
-      wireDcSwLifecycle(swWorker, assetsDc, pc);
-      notifySwDcState(swWorker, apiDc.readyState === 'open');
+      wireDcSwLifecycle(apiDc, pc);
+      if (dualDc && assetsDc !== apiDc) {
+        wireDcSwLifecycle(assetsDc, pc);
+      }
+      notifySwDcState(activeSwWorker(), apiDc.readyState === 'open');
 
       if (shellSession._dcHeartbeat) {
         clearInterval(shellSession._dcHeartbeat);
       }
       shellSession._dcHeartbeat = setInterval(function () {
         if (!shellSession.apiDc || shellSession.apiDc.readyState !== 'open') return;
-        var worker = navigator.serviceWorker.controller || shellSession.reg?.active;
-        notifySwDcState(worker, true);
+        notifySwDcState(activeSwWorker(), true);
       }, 3000);
 
       hideProgress();

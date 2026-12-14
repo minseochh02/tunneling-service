@@ -62,6 +62,8 @@
 
   var DC_LABEL_API = 'egdesk-api';
   var DC_LABEL_ASSETS = 'egdesk-assets';
+  /** Single-channel visitors; must match desktop answerer until multi-DC EGDesk ships. */
+  var DC_LABEL_LEGACY = 'egdesk-tunnel';
 
   /**
    * Pick visitor SCTP lane: API (mutating + /api/*) vs assets (/_next/static, file extensions).
@@ -133,6 +135,7 @@
       p.chunks.push(evt.payload);
     } else if (evt.type === 'response_end') {
       var body = concatChunks(p.chunks);
+      if (p.dcWatch) clearInterval(p.dcWatch);
       clearTimeout(p.timer);
       delete this.pending[id];
       egdeskTrace(id, 'dc_response_complete', 'status=' + (p.status || 200) + ' body_bytes=' + body.byteLength);
@@ -142,6 +145,7 @@
         body: body,
       });
     } else if (evt.type === 'error') {
+      if (p.dcWatch) clearInterval(p.dcWatch);
       clearTimeout(p.timer);
       delete this.pending[id];
       p.reject(new Error(evt.message || 'tunnel error'));
@@ -192,6 +196,7 @@
       var id = ids[i];
       var p = this.pending[id];
       if (!p) continue;
+      if (p.dcWatch) clearInterval(p.dcWatch);
       clearTimeout(p.timer);
       delete this.pending[id];
       egdeskTrace(id, 'dc_rejected', 'reason=' + msg);
@@ -199,10 +204,23 @@
     }
   };
 
+  function rejectPending(self, id, p, reason, errMsg) {
+    if (!p) return;
+    if (p.dcWatch) clearInterval(p.dcWatch);
+    clearTimeout(p.timer);
+    delete self.pending[id];
+    egdeskTrace(id, 'dc_rejected', 'reason=' + reason);
+    p.reject(new Error(errMsg || reason));
+  }
+
   TunnelDcMux.prototype.httpFetch = function (spec) {
     var self = this;
     var id = spec.request_id || 'br_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
     var dc = this.dc;
+  var method = (spec.method || 'GET').toUpperCase();
+  var defaultTimeout = method === 'GET' || method === 'HEAD' ? 11000 : 118000;
+  var timeoutMs =
+    typeof spec.timeoutMs === 'number' && spec.timeoutMs > 0 ? spec.timeoutMs : defaultTimeout;
     return new Promise(function (resolve, reject) {
       if (!dc || dc.readyState !== 'open') {
         egdeskTrace(id, 'dc_rejected', 'reason=not_open state=' + (dc ? dc.readyState : 'none'));
@@ -211,17 +229,24 @@
       }
 
       var timer = setTimeout(function () {
-        console.warn(
-          '[egdesk-dc] request timeout',
-          id,
-          (spec.method || 'GET').toUpperCase(),
-          spec.path || '/',
-        );
-        delete self.pending[id];
-        egdeskTrace(id, 'dc_rejected', 'reason=request_timeout');
-        reject(new Error('request timeout'));
-      }, spec.timeoutMs || 300000);
-      self.pending[id] = { resolve: resolve, reject: reject, timer: timer, chunks: [] };
+        console.warn('[egdesk-dc] request timeout', id, method, spec.path || '/', timeoutMs + 'ms');
+        var p = self.pending[id];
+        rejectPending(self, id, p, 'request_timeout', 'request timeout');
+      }, timeoutMs);
+      var pending = {
+        resolve: resolve,
+        reject: reject,
+        timer: timer,
+        chunks: [],
+        dcWatch: null,
+      };
+      self.pending[id] = pending;
+
+      pending.dcWatch = setInterval(function () {
+        if (!dc || dc.readyState !== 'open') {
+          rejectPending(self, id, self.pending[id], 'dc_closed_while_pending', 'data channel closed');
+        }
+      }, 400);
 
       var bodyLen = 0;
       if (spec.body) {
@@ -252,11 +277,8 @@
         dc.send(JSON.stringify(meta));
         egdeskTrace(id, 'dc_sent', meta.method + ' ' + (meta.path || '/'));
       } catch (sendErr) {
-        clearTimeout(timer);
-        delete self.pending[id];
         var sendMsg = sendErr && sendErr.message ? sendErr.message : String(sendErr);
-        egdeskTrace(id, 'dc_rejected', 'reason=send_failed ' + sendMsg);
-        reject(sendErr instanceof Error ? sendErr : new Error(sendMsg));
+        rejectPending(self, id, pending, 'send_failed', sendMsg);
         return;
       }
 
@@ -269,10 +291,7 @@
         for (var off = 0; off < u8.length; off += self.chunkSize) {
           await waitDcDrain(dc);
           if (dc.readyState !== 'open') {
-            clearTimeout(timer);
-            delete self.pending[id];
-            egdeskTrace(id, 'dc_rejected', 'reason=dc_closed_during_body');
-            reject(new Error('dc closed'));
+            rejectPending(self, id, self.pending[id], 'dc_closed_during_body', 'dc closed');
             return;
           }
           var end = Math.min(off + self.chunkSize, u8.length);
@@ -288,10 +307,7 @@
         }
       })().catch(function (err) {
         console.warn('[egdesk-dc] request body send failed', id, err && err.message ? err.message : err);
-        clearTimeout(timer);
-        delete self.pending[id];
-        egdeskTrace(id, 'dc_rejected', 'reason=body_send_failed');
-        reject(err);
+        rejectPending(self, id, self.pending[id], 'body_send_failed', err && err.message ? err.message : 'body send failed');
       });
     });
   };
@@ -328,6 +344,7 @@
     egdeskTrace: egdeskTrace,
     DC_LABEL_API: DC_LABEL_API,
     DC_LABEL_ASSETS: DC_LABEL_ASSETS,
+    DC_LABEL_LEGACY: DC_LABEL_LEGACY,
     pickTunnelDcLabel: pickTunnelDcLabel,
     MAGIC: MAGIC,
     CHUNK_MIN: CHUNK_MIN,

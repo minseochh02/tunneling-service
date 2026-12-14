@@ -3326,7 +3326,8 @@ def _tunnel_browser_shell_html(
     data-tunnel-path="{safe_path}"
     data-bootstrap-url="{bootstrap_url}"
     data-sw-url="{sw_url}"
-    data-tunnel-prefix="{tunnel_prefix}"></div>
+    data-tunnel-prefix="{tunnel_prefix}"
+    data-dual-dc="0"></div>
   <div id="egdesk-tunnel-progress" aria-hidden="true"><span></span></div>
   <div id="egdesk-tunnel-error" role="alert"></div>
   <div id="egdesk-tunnel-content"></div>

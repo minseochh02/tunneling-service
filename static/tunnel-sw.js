@@ -45,6 +45,7 @@ self.addEventListener('activate', function (event) {
   event.waitUntil(
     self.clients.claim().then(function () {
       syncPrefixFromScope();
+      bridgeDcOpen = false;
       return notifyClientsSwActivated();
     }),
   );
@@ -151,6 +152,9 @@ async function pickBridgeClient() {
     if (pinned && pinned.url && pathUnderTunnel(pinned.url)) {
       return pinned;
     }
+    console.warn('[egdesk-sw] bridge host client gone — clearing pin', bridgeClientId);
+    bridgeClientId = '';
+    bridgeDcOpen = false;
   }
   var clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
   var top = clients.find(function (c) {
