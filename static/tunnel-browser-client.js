@@ -409,6 +409,7 @@
 
   (async function main() {
     try {
+      document.documentElement.setAttribute('data-egdesk-tunnel-shell', '1');
       const Proto = window.TunnelDcProtocol;
       if (!Proto || !Proto.TunnelDcMux) {
         throw new Error('Tunnel protocol script failed to load');

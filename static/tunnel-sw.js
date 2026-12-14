@@ -45,6 +45,7 @@ self.addEventListener('activate', function (event) {
   event.waitUntil(
     self.clients.claim().then(function () {
       syncPrefixFromScope();
+      bridgeClientId = '';
       bridgeDcOpen = false;
       return notifyClientsSwActivated();
     }),
@@ -146,21 +147,23 @@ async function isTopLevelDocumentNavigation(event) {
   return client.frameType !== 'nested';
 }
 
+/**
+ * Only the bootstrap shell (egdesk-bridge-host) may answer egdesk-fetch.
+ * Do not fall back to arbitrary top-level tunnel tabs — they may be bridged
+ * app HTML without tunnel-browser-client.js.
+ */
 async function pickBridgeClient() {
-  if (bridgeClientId) {
-    var pinned = await self.clients.get(bridgeClientId);
-    if (pinned && pinned.url && pathUnderTunnel(pinned.url)) {
-      return pinned;
-    }
-    console.warn('[egdesk-sw] bridge host client gone — clearing pin', bridgeClientId);
-    bridgeClientId = '';
-    bridgeDcOpen = false;
+  if (!bridgeClientId) {
+    return null;
   }
-  var clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-  var top = clients.find(function (c) {
-    return c.url && pathUnderTunnel(c.url) && c.frameType === 'top-level';
-  });
-  return top || null;
+  var pinned = await self.clients.get(bridgeClientId);
+  if (pinned && pinned.url && pathUnderTunnel(pinned.url)) {
+    return pinned;
+  }
+  console.warn('[egdesk-sw] bridge host client gone — clearing pin', bridgeClientId);
+  bridgeClientId = '';
+  bridgeDcOpen = false;
+  return null;
 }
 
 function networkFetch(request) {
@@ -188,6 +191,29 @@ function bridgeFailureResponse(request, err, reason) {
   );
 }
 
+function noBridgeHostResponse(request, detail) {
+  var tunnelPath = tunnelPathFromUrl(request.url);
+  void notifyClientsSwActivated();
+  return new Response(
+    JSON.stringify({
+      error: 'egdesk_tunnel_bridge_failed',
+      reason: 'no_bridge_host',
+      message:
+        detail ||
+        'WebRTC bootstrap shell is not registered. Reload this tunnel tab (hard refresh).',
+      reload_shell: true,
+      path: tunnelPath,
+    }),
+    {
+      status: 502,
+      headers: {
+        'content-type': 'application/json',
+        'X-Egdesk-Reload-Shell': '1',
+      },
+    },
+  );
+}
+
 function proxyRequiresWebrtcResponse(tunnelPath, reason) {
   console.warn('[egdesk-sw] __*_proxy blocked from Render fallback', tunnelPath, reason);
   return new Response(
@@ -207,10 +233,14 @@ function proxyRequiresWebrtcResponse(tunnelPath, reason) {
 
 function bridgeFetch(request, timeoutMs) {
   return new Promise(function (resolve, reject) {
+    if (!bridgeClientId) {
+      reject(new Error('no_bridge_host'));
+      return;
+    }
     pickBridgeClient()
       .then(function (controller) {
         if (!controller) {
-          reject(new Error('no bridge client'));
+          reject(new Error('no_bridge_host'));
           return;
         }
 
@@ -365,14 +395,23 @@ async function handleTunnelFetch(event) {
   var bridgeClient = await pickBridgeClient();
   if (!bridgeClient) {
     if (isEgdeskMcpProxyPath(tunnelPath)) {
-      return proxyRequiresWebrtcResponse(tunnelPath, 'no_shell_client');
+      return proxyRequiresWebrtcResponse(tunnelPath, 'no_bridge_host');
+    }
+    if (isStaticLegacyFallbackPath(tunnelPath)) {
+      console.warn(
+        '[egdesk-sw] static → gateway WSS fallback (no bridge host)',
+        event.request.method,
+        tunnelPath,
+      );
+      return networkFetch(event.request);
     }
     console.warn(
-      '[egdesk-sw] network fallback (no shell client)',
+      '[egdesk-sw] no_bridge_host (fail-fast)',
       event.request.method,
       tunnelPath,
+      'bridge_dc_open=' + bridgeDcOpen,
     );
-    return networkFetch(event.request);
+    return noBridgeHostResponse(event.request);
   }
 
   if (!bridgeDcOpen) {
@@ -390,11 +429,15 @@ async function handleTunnelFetch(event) {
   try {
     return await cachedOrBridgeFetch(event.request, bridgeMs);
   } catch (err) {
+    var errMsg = err && err.message ? err.message : String(err);
+    if (errMsg === 'no_bridge_host') {
+      return noBridgeHostResponse(event.request);
+    }
     console.warn(
       '[egdesk-sw] bridge failed',
       event.request.method,
       tunnelPath,
-      err && err.message ? err.message : err,
+      errMsg,
     );
     if (isEgdeskMcpProxyPath(tunnelPath)) {
       return bridgeFailureResponse(event.request, err, 'proxy_bridge_failed');
