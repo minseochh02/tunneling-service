@@ -279,7 +279,52 @@ function bridgeFetch(request, timeoutMs) {
         var portClosed = false;
         var streaming = false;
         var streamController = null;
+        var streamChunkQueue = [];
+        var streamEndPending = false;
         var bridgeReqId = '';
+
+        function chunkToUint8(body) {
+          if (!body) return null;
+          if (body instanceof Uint8Array) return body;
+          if (body instanceof ArrayBuffer) return new Uint8Array(body);
+          return new Uint8Array(body);
+        }
+
+        function flushStreamQueue() {
+          if (!streamController) return;
+          while (streamChunkQueue.length) {
+            var queued = streamChunkQueue.shift();
+            try {
+              streamController.enqueue(queued);
+            } catch (_) {
+              streamChunkQueue.length = 0;
+              break;
+            }
+          }
+          if (streamEndPending) {
+            try {
+              streamController.close();
+            } catch (_) {
+              /* ignore */
+            }
+            streamEndPending = false;
+            closePort();
+          }
+        }
+
+        function enqueueStreamChunk(body) {
+          var chunk = chunkToUint8(body);
+          if (!chunk || !chunk.byteLength) return;
+          if (!streamController) {
+            streamChunkQueue.push(chunk);
+            return;
+          }
+          try {
+            streamController.enqueue(chunk);
+          } catch (_) {
+            /* stream closed */
+          }
+        }
 
         function closePort() {
           if (portClosed) return;
@@ -330,6 +375,7 @@ function bridgeFetch(request, timeoutMs) {
             var readable = new ReadableStream({
               start: function (ctrl) {
                 streamController = ctrl;
+                flushStreamQueue();
               },
               cancel: function () {
                 try {
@@ -346,17 +392,7 @@ function bridgeFetch(request, timeoutMs) {
               new Response(readable, { status: msg.status || 200, headers: streamHeaders }),
             );
           } else if (msg.type === 'egdesk-fetch-stream-chunk') {
-            if (streamController && msg.body) {
-              try {
-                var chunk =
-                  msg.body instanceof ArrayBuffer
-                    ? new Uint8Array(msg.body)
-                    : new Uint8Array(msg.body);
-                streamController.enqueue(chunk);
-              } catch (_) {
-                /* stream closed */
-              }
-            }
+            enqueueStreamChunk(msg.body);
           } else if (msg.type === 'egdesk-fetch-stream-end') {
             egdeskTrace(msg.bridgeReqId || bridgeReqId, 'sw_stream_end', 'ok');
             if (streamController) {
@@ -365,8 +401,10 @@ function bridgeFetch(request, timeoutMs) {
               } catch (_) {
                 /* ignore */
               }
+              closePort();
+            } else {
+              streamEndPending = true;
             }
-            closePort();
           } else if (msg.type === 'egdesk-fetch-response') {
             var headers = new Headers(msg.headers || {});
             egdeskTrace(
