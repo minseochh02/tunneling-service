@@ -388,6 +388,8 @@ async function handleTunnelFetch(event) {
   var tunnelPath = tunnelPathFromUrl(event.request.url);
 
   if (await isTopLevelDocumentNavigation(event)) {
+    // New document (shell, legacy ?egdesk_transport=legacy, or WSS HTML) — drop stale shell pin.
+    bridgeClientId = '';
     bridgeDcOpen = false;
     return networkFetch(event.request);
   }
