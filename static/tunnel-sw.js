@@ -275,22 +275,36 @@ function bridgeFetch(request, timeoutMs) {
         }
 
         var channel = new MessageChannel();
-        var done = false;
+        var settled = false;
+        var portClosed = false;
+        var streaming = false;
+        var streamController = null;
+        var bridgeReqId = '';
 
-        function finish(err, response) {
-          if (done) return;
-          done = true;
+        function closePort() {
+          if (portClosed) return;
+          portClosed = true;
           clearTimeout(timer);
           try {
             channel.port1.close();
           } catch (_) {
             /* ignore */
           }
-          if (err) reject(err);
-          else resolve(response);
+        }
+
+        function deliverResponse(response) {
+          if (settled) return;
+          settled = true;
+          resolve(response);
+        }
+
+        function finishError(err) {
+          closePort();
+          if (!settled) reject(err);
         }
 
         var timer = setTimeout(function () {
+          if (streaming) return;
           console.warn(
             '[egdesk-sw] bridge timeout',
             request.method,
@@ -298,20 +312,70 @@ function bridgeFetch(request, timeoutMs) {
             timeoutMs + 'ms',
             'bridge_dc_open=' + bridgeDcOpen,
           );
-          finish(new Error('bridge timeout'));
+          finishError(new Error('bridge timeout'));
         }, timeoutMs);
 
         channel.port1.onmessage = function (ev) {
           var msg = ev.data;
-          if (!msg || done) return;
-          if (msg.type === 'egdesk-fetch-response') {
+          if (!msg || portClosed) return;
+          if (msg.type === 'egdesk-fetch-stream-start') {
+            streaming = true;
+            clearTimeout(timer);
+            var streamHeaders = new Headers(msg.headers || {});
+            egdeskTrace(
+              msg.bridgeReqId || bridgeReqId,
+              'sw_stream_start',
+              'status=' + (msg.status || 200),
+            );
+            var readable = new ReadableStream({
+              start: function (ctrl) {
+                streamController = ctrl;
+              },
+              cancel: function () {
+                try {
+                  controller.postMessage({
+                    type: 'egdesk-stream-cancel',
+                    bridgeReqId: msg.bridgeReqId || bridgeReqId,
+                  });
+                } catch (_) {
+                  /* ignore */
+                }
+              },
+            });
+            deliverResponse(
+              new Response(readable, { status: msg.status || 200, headers: streamHeaders }),
+            );
+          } else if (msg.type === 'egdesk-fetch-stream-chunk') {
+            if (streamController && msg.body) {
+              try {
+                var chunk =
+                  msg.body instanceof ArrayBuffer
+                    ? new Uint8Array(msg.body)
+                    : new Uint8Array(msg.body);
+                streamController.enqueue(chunk);
+              } catch (_) {
+                /* stream closed */
+              }
+            }
+          } else if (msg.type === 'egdesk-fetch-stream-end') {
+            egdeskTrace(msg.bridgeReqId || bridgeReqId, 'sw_stream_end', 'ok');
+            if (streamController) {
+              try {
+                streamController.close();
+              } catch (_) {
+                /* ignore */
+              }
+            }
+            closePort();
+          } else if (msg.type === 'egdesk-fetch-response') {
             var headers = new Headers(msg.headers || {});
             egdeskTrace(
               msg.bridgeReqId || bridgeReqId,
               'sw_response_complete',
               'status=' + (msg.status || 200),
             );
-            finish(null, new Response(msg.body, { status: msg.status || 200, headers: headers }));
+            deliverResponse(new Response(msg.body, { status: msg.status || 200, headers: headers }));
+            closePort();
           } else if (msg.type === 'egdesk-fetch-error') {
             egdeskTrace(
               msg.bridgeReqId || '',
@@ -325,12 +389,19 @@ function bridgeFetch(request, timeoutMs) {
               msg.message || 'fetch failed',
               msg.bridgeReqId || '',
             );
-            finish(new Error(msg.message || 'fetch failed'));
+            if (streamController) {
+              try {
+                streamController.error(new Error(msg.message || 'fetch failed'));
+              } catch (_) {
+                /* ignore */
+              }
+            }
+            finishError(new Error(msg.message || 'fetch failed'));
           }
         };
 
         channel.port1.onmessageerror = function () {
-          finish(new Error('bridge port error'));
+          finishError(new Error('bridge port error'));
         };
 
         var headers = {};
@@ -345,8 +416,8 @@ function bridgeFetch(request, timeoutMs) {
 
         bodyPromise
           .then(function (bodyBuf) {
-            if (done) return;
-            var bridgeReqId =
+            if (portClosed) return;
+            bridgeReqId =
               'sw_' +
               Math.random().toString(36).slice(2) +
               Date.now().toString(36);
@@ -376,7 +447,7 @@ function bridgeFetch(request, timeoutMs) {
             );
           })
           .catch(function (err) {
-            finish(err);
+            finishError(err);
           });
       })
       .catch(reject);

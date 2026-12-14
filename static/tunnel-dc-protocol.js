@@ -69,6 +69,25 @@
    * Pick visitor SCTP lane: API (mutating + /api/*) vs assets (/_next/static, file extensions).
    * @returns {string} DC label
    */
+  var STREAM_SEGMENT_RE = /(?:^|\/)(?:sse|stream)\/?$/;
+
+  function isStreamHttpRequest(method, path, headers) {
+    var m = (method || 'GET').toUpperCase();
+    if (m !== 'GET' && m !== 'HEAD') return false;
+    var accept = '';
+    if (headers) {
+      accept = (
+        headers.accept ||
+        headers.Accept ||
+        headers['accept'] ||
+        ''
+      ).toLowerCase();
+    }
+    if (accept.indexOf('text/event-stream') >= 0) return true;
+    var pathOnly = (path || '').split('?')[0];
+    return STREAM_SEGMENT_RE.test(pathOnly);
+  }
+
   function pickTunnelDcLabel(method, path) {
     var m = (method || 'GET').toUpperCase();
     if (m !== 'GET' && m !== 'HEAD') {
@@ -131,9 +150,37 @@
       p.headers = evt.headers || {};
       p.chunks = [];
       p.bodyLength = evt.body_length || 0;
+    } else if (evt.type === 'response_start') {
+      p.status = evt.status_code;
+      p.headers = evt.headers || {};
+      p.streaming = true;
+      if (p.timer) {
+        clearTimeout(p.timer);
+        p.timer = null;
+      }
+      if (p.onStreamStart) {
+        p.onStreamStart({ status_code: p.status, headers: p.headers });
+      }
     } else if (evt.type === 'response_chunk') {
-      p.chunks.push(evt.payload);
+      if (p.streaming) {
+        if (p.onStreamChunk) p.onStreamChunk(evt.payload);
+      } else {
+        p.chunks.push(evt.payload);
+      }
     } else if (evt.type === 'response_end') {
+      if (p.streaming) {
+        if (p.dcWatch) clearInterval(p.dcWatch);
+        if (p.timer) clearTimeout(p.timer);
+        delete this.pending[id];
+        if (p.onStreamEnd) p.onStreamEnd();
+        egdeskTrace(id, 'dc_stream_end', 'status=' + (p.status || 200));
+        p.resolve({
+          status_code: p.status || 200,
+          headers: p.headers || {},
+          streaming: true,
+        });
+        return;
+      }
       var body = concatChunks(p.chunks);
       if (p.dcWatch) clearInterval(p.dcWatch);
       clearTimeout(p.timer);
@@ -161,7 +208,12 @@
         return;
       }
       if (!msg || msg.v !== 2) return;
-      if (msg.type === 'response_meta' || msg.type === 'response_end' || msg.type === 'error') {
+      if (
+        msg.type === 'response_meta' ||
+        msg.type === 'response_start' ||
+        msg.type === 'response_end' ||
+        msg.type === 'error'
+      ) {
         this._emitToWaiter(msg.request_id, msg);
       }
       return;
@@ -172,7 +224,10 @@
       var m = unpacked.meta;
       if (m.dir === 'res') {
         this._emitToWaiter(m.id, { type: 'response_chunk', payload: unpacked.payload });
-        if (m.fin) this._emitToWaiter(m.id, { type: 'response_end', request_id: m.id });
+        var pend = this.pending[m.id];
+        if (m.fin && (!pend || !pend.streaming)) {
+          this._emitToWaiter(m.id, { type: 'response_end', request_id: m.id });
+        }
       }
     }
   };
@@ -213,14 +268,25 @@
     p.reject(new Error(errMsg || reason));
   }
 
+  TunnelDcMux.prototype.cancelStream = function (requestId) {
+    var dc = this.dc;
+    if (!dc || dc.readyState !== 'open' || !requestId) return;
+    try {
+      dc.send(JSON.stringify({ v: 2, type: 'stream_cancel', request_id: requestId }));
+    } catch (_) {
+      /* ignore */
+    }
+  };
+
   TunnelDcMux.prototype.httpFetch = function (spec) {
     var self = this;
     var id = spec.request_id || 'br_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
     var dc = this.dc;
-  var method = (spec.method || 'GET').toUpperCase();
-  var defaultTimeout = method === 'GET' || method === 'HEAD' ? 11000 : 118000;
-  var timeoutMs =
-    typeof spec.timeoutMs === 'number' && spec.timeoutMs > 0 ? spec.timeoutMs : defaultTimeout;
+    var method = (spec.method || 'GET').toUpperCase();
+    var streaming = Boolean(spec.streaming);
+    var defaultTimeout = method === 'GET' || method === 'HEAD' ? 11000 : 118000;
+    var timeoutMs =
+      typeof spec.timeoutMs === 'number' && spec.timeoutMs > 0 ? spec.timeoutMs : defaultTimeout;
     return new Promise(function (resolve, reject) {
       if (!dc || dc.readyState !== 'open') {
         egdeskTrace(id, 'dc_rejected', 'reason=not_open state=' + (dc ? dc.readyState : 'none'));
@@ -229,8 +295,11 @@
       }
 
       var timer = setTimeout(function () {
-        console.warn('[egdesk-dc] request timeout', id, method, spec.path || '/', timeoutMs + 'ms');
         var p = self.pending[id];
+        if (streaming && p && p.streaming) {
+          return;
+        }
+        console.warn('[egdesk-dc] request timeout', id, method, spec.path || '/', timeoutMs + 'ms');
         rejectPending(self, id, p, 'request_timeout', 'request timeout');
       }, timeoutMs);
       var pending = {
@@ -238,6 +307,10 @@
         reject: reject,
         timer: timer,
         chunks: [],
+        streaming: streaming,
+        onStreamStart: spec.onStreamStart,
+        onStreamChunk: spec.onStreamChunk,
+        onStreamEnd: spec.onStreamEnd,
         dcWatch: null,
       };
       self.pending[id] = pending;
@@ -346,6 +419,7 @@
     DC_LABEL_ASSETS: DC_LABEL_ASSETS,
     DC_LABEL_LEGACY: DC_LABEL_LEGACY,
     pickTunnelDcLabel: pickTunnelDcLabel,
+    isStreamHttpRequest: isStreamHttpRequest,
     MAGIC: MAGIC,
     CHUNK_MIN: CHUNK_MIN,
     CHUNK_MAX: CHUNK_MAX,
