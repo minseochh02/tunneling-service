@@ -162,25 +162,41 @@
     return navigator.serviceWorker.controller || shellSession.reg?.active || null;
   }
 
+  function listenOnceBridgeHostAck(timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => {
+        cleanup();
+        reject(new Error('Bridge host ack timed out'));
+      }, timeoutMs);
+      const onMsg = (ev) => {
+        if (ev.data && ev.data.type === 'egdesk-bridge-host-ack') {
+          cleanup();
+          resolve(true);
+        }
+      };
+      const cleanup = () => {
+        clearTimeout(t);
+        navigator.serviceWorker.removeEventListener('message', onMsg);
+        window.removeEventListener('message', onMsg);
+      };
+      navigator.serviceWorker.addEventListener('message', onMsg);
+      window.addEventListener('message', onMsg);
+    });
+  }
+
   function postBridgeHostToSw(worker) {
     if (!worker) {
       return Promise.resolve(false);
     }
-    return new Promise((resolve) => {
-      const t = setTimeout(() => {
-        navigator.serviceWorker.removeEventListener('message', onMsg);
-        resolve(false);
-      }, 8000);
-      const onMsg = (ev) => {
-        if (ev.data && ev.data.type === 'egdesk-bridge-host-ack') {
-          clearTimeout(t);
-          navigator.serviceWorker.removeEventListener('message', onMsg);
-          resolve(true);
-        }
-      };
-      navigator.serviceWorker.addEventListener('message', onMsg);
-      worker.postMessage({ type: 'egdesk-bridge-host' });
+    console.log('[egdesk-bridge] posting egdesk-bridge-host', {
+      script: worker.scriptURL || '(unknown)',
     });
+    const ackWait = listenOnceBridgeHostAck(8000);
+    worker.postMessage({ type: 'egdesk-bridge-host' });
+    return ackWait.then(
+      () => true,
+      () => false,
+    );
   }
 
   function postToSw(worker, payload) {
@@ -233,10 +249,11 @@
       bindWorker(reg.active);
     }
     reg.addEventListener('controllerchange', () => {
+      if (reg.active) {
+        bindWorker(reg.active);
+      }
       if (shellSession.apiDc && shellSession.apiDc.readyState === 'open') {
         void shellSession.reregisterSwBridge('controllerchange');
-      } else if (reg.active) {
-        bindWorker(reg.active);
       }
     });
 
@@ -353,7 +370,45 @@
     return tunnelPrefix.endsWith('/') ? tunnelPrefix.slice(0, -1) : tunnelPrefix;
   }
 
-  async function waitForSwControl(reg) {
+  const shellSession = {
+    apiDc: null,
+    assetsDc: null,
+    pc: null,
+    reg: null,
+    pendingSwReregister: null,
+    async reregisterSwBridge(reason) {
+      const worker = activeSwWorker();
+      if (!worker || !this.apiDc || this.apiDc.readyState !== 'open') {
+        this.pendingSwReregister = reason || 'pending';
+        console.warn('[egdesk-bridge] defer reregister', reason || '', 'dc_open=false');
+        return false;
+      }
+      worker.postMessage({ type: 'egdesk-tunnel-init', tunnelPrefix: normalizePrefix() });
+      const ack = await postBridgeHostToSw(worker);
+      notifySwDcState(worker, true);
+      console.log(
+        '[egdesk-bridge] re-registered shell with SW',
+        reason || 'unknown',
+        'bridge_host_ack=' + ack,
+      );
+      return ack;
+    },
+  };
+
+  function installEarlySwHooks(reg) {
+    navigator.serviceWorker.addEventListener('message', (ev) => {
+      if (!ev.data || ev.data.type !== 'egdesk-sw-activate') return;
+      console.log('[egdesk-bridge] egdesk-sw-activate — re-register bridge-host');
+      void shellSession.reregisterSwBridge('sw-activate');
+    });
+    reg.addEventListener('controllerchange', () => {
+      if (shellSession.apiDc && shellSession.apiDc.readyState === 'open') {
+        void shellSession.reregisterSwBridge('controllerchange');
+      }
+    });
+  }
+
+  async function waitForSwController(reg) {
     await navigator.serviceWorker.ready;
     if (!navigator.serviceWorker.controller) {
       await new Promise((resolve) => {
@@ -370,42 +425,30 @@
     if (!worker) {
       throw new Error('Service worker did not become active');
     }
-    worker.postMessage({ type: 'egdesk-tunnel-init', tunnelPrefix: normalizePrefix() });
-    await new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('Service worker init timed out')), 15000);
-      const onMsg = (ev) => {
-        if (ev.data && ev.data.type === 'egdesk-bridge-host-ack') {
-          clearTimeout(t);
-          navigator.serviceWorker.removeEventListener('message', onMsg);
-          resolve();
-        }
-      };
-      navigator.serviceWorker.addEventListener('message', onMsg);
-      worker.postMessage({ type: 'egdesk-bridge-host' });
-    });
+    return worker;
   }
 
-  const shellSession = {
-    apiDc: null,
-    assetsDc: null,
-    pc: null,
-    reg: null,
-    async reregisterSwBridge(reason) {
-      const worker = activeSwWorker();
-      if (!worker || !this.apiDc || this.apiDc.readyState !== 'open') {
-        console.warn('[egdesk-bridge] skip reregister', reason || '', 'dc_open=false');
-        return;
-      }
+  /** DC open + bridge-host ack on the controlling SW before loading the app iframe. */
+  async function ensureSwBridgeRegistration(reg) {
+    if (!shellSession.apiDc || shellSession.apiDc.readyState !== 'open') {
+      throw new Error('Data channel not open before SW bridge registration');
+    }
+    const attempts = 4;
+    for (let i = 0; i < attempts; i++) {
+      const worker = await waitForSwController(reg);
       worker.postMessage({ type: 'egdesk-tunnel-init', tunnelPrefix: normalizePrefix() });
       const ack = await postBridgeHostToSw(worker);
-      notifySwDcState(worker, true);
-      console.log(
-        '[egdesk-bridge] re-registered shell with SW',
-        reason || 'unknown',
-        'bridge_host_ack=' + ack,
-      );
-    },
-  };
+      if (ack) {
+        notifySwDcState(worker, true);
+        console.log('[egdesk-bridge] bridge ready for iframe', { attempt: i + 1 });
+        shellSession.pendingSwReregister = null;
+        return;
+      }
+      console.warn('[egdesk-bridge] bridge-host ack missing, retrying', { attempt: i + 1 });
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    throw new Error('Service worker bridge registration failed');
+  }
 
   (async function main() {
     try {
@@ -423,11 +466,16 @@
 
       const bootstrap = await loadBootstrap();
       const reg = await registerServiceWorker();
+      shellSession.reg = reg;
+      installEarlySwHooks(reg);
+      const earlyWorker = reg.active || navigator.serviceWorker.controller;
+      if (earlyWorker) {
+        earlyWorker.postMessage({ type: 'egdesk-tunnel-init', tunnelPrefix: normalizePrefix() });
+      }
       const { apiDc, assetsDc, pc } = await connectWebRtc(bootstrap, dcLabels, dualDc);
       shellSession.apiDc = apiDc;
       shellSession.assetsDc = assetsDc;
       shellSession.pc = pc;
-      shellSession.reg = reg;
 
       const muxByLabel = {};
       if (dualDc) {
@@ -446,7 +494,11 @@
       }
 
       initSwBridge(reg, muxByLabel, Proto.pickTunnelDcLabel);
-      await waitForSwControl(reg);
+      await ensureSwBridgeRegistration(reg);
+      if (shellSession.pendingSwReregister) {
+        await shellSession.reregisterSwBridge(shellSession.pendingSwReregister);
+        shellSession.pendingSwReregister = null;
+      }
 
       wireDcSwLifecycle(apiDc, pc);
       if (dualDc && assetsDc !== apiDc) {

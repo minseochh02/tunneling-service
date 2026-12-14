@@ -15,6 +15,8 @@ var bridgeDcOpen = false;
 /** Max wait for shell → DC reply before failing the fetch (not Render proxy). */
 var BRIDGE_REPLY_MS = 12000;
 var BRIDGE_REPLY_POST_MS = 120000;
+/** Boot grace: WebRTC shell may still be registering bridge-host after SW activate. */
+var BRIDGE_HOST_GRACE_MS = 5000;
 
 /** Content-hashed Next static chunks — safe to cache across reloads (no WebRTC re-fetch). */
 var NEXT_STATIC_CACHE = 'egdesk-tunnel-next-static-v1';
@@ -70,6 +72,7 @@ self.addEventListener('message', function (event) {
       bridgeDcOpen = false;
     }
     syncPrefixFromScope();
+    console.log('[egdesk-sw] bridge-host registered client=' + bridgeClientId);
     event.source.postMessage({ type: 'egdesk-bridge-host-ack' });
     return;
   }
@@ -163,6 +166,33 @@ async function pickBridgeClient() {
   console.warn('[egdesk-sw] bridge host client gone — clearing pin', bridgeClientId);
   bridgeClientId = '';
   bridgeDcOpen = false;
+  return null;
+}
+
+function delayMs(ms) {
+  return new Promise(function (resolve) {
+    setTimeout(resolve, ms);
+  });
+}
+
+/** Poll for shell bridge-host registration (avoids 0ms fail-fast during WebRTC bootstrap). */
+async function pickBridgeClientWithGrace() {
+  var step = 50;
+  var waited = 0;
+  while (waited <= BRIDGE_HOST_GRACE_MS) {
+    var client = await pickBridgeClient();
+    if (client) {
+      if (waited > 0) {
+        console.log('[egdesk-sw] bridge host ready after ' + waited + 'ms wait');
+      }
+      return client;
+    }
+    if (waited >= BRIDGE_HOST_GRACE_MS) {
+      break;
+    }
+    await delayMs(step);
+    waited += step;
+  }
   return null;
 }
 
@@ -394,7 +424,7 @@ async function handleTunnelFetch(event) {
     return networkFetch(event.request);
   }
 
-  var bridgeClient = await pickBridgeClient();
+  var bridgeClient = await pickBridgeClientWithGrace();
   if (!bridgeClient) {
     if (isEgdeskMcpProxyPath(tunnelPath)) {
       return proxyRequiresWebrtcResponse(tunnelPath, 'no_bridge_host');
