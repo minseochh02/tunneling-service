@@ -511,6 +511,9 @@
 
       const headers = data.headers || {};
       headers['x-forwarded-host'] = window.location.host;
+      if (!headers['origin'] && !headers['Origin']) {
+        headers['origin'] = window.location.origin;
+      }
       headers['x-egdesk-tunnel-bridge'] = '1';
       const bridgeReqId = data.bridgeReqId || '';
       const method = data.method || 'GET';
@@ -816,7 +819,7 @@
       const iframe = document.createElement('iframe');
       iframe.title = 'Hosted application';
       iframe.sandbox =
-        'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-top-navigation allow-top-navigation-by-user-activation';
+        'allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads allow-top-navigation allow-top-navigation-by-user-activation';
       iframe.style.cssText = 'width:100%;height:100vh;border:0;display:block';
       frameHost.innerHTML = '';
       frameHost.appendChild(iframe);
