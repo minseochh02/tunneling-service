@@ -453,6 +453,31 @@
     return keys.map((k) => k + '=' + out[k]).join('; ');
   }
 
+  function maybeRedirectTopForVisitorOAuth(reqPath, resp) {
+    if (!reqPath || reqPath.indexOf('__visitor_auth_proxy') < 0) return false;
+    if (!resp || resp.status_code !== 200 || !resp.body) return false;
+    try {
+      const text =
+        typeof resp.body === 'string'
+          ? resp.body
+          : new TextDecoder().decode(
+              resp.body instanceof Uint8Array ? resp.body : new Uint8Array(resp.body),
+            );
+      const parsed = JSON.parse(text);
+      if (!parsed || parsed.success === false || typeof parsed.authUrl !== 'string') {
+        return false;
+      }
+      const target = new URL(parsed.authUrl);
+      if (target.protocol !== 'https:' && target.protocol !== 'http:') return false;
+      if (target.origin === window.location.origin) return false;
+      console.log('[egdesk-bridge] top-level OAuth redirect', target.origin);
+      window.location.href = target.href;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   function extractDefaultProject() {
     const m = (tunnelPath || '').match(/^\/p\/([^/?#]+)/);
     return m && m[1] ? m[1] : '';
@@ -622,6 +647,9 @@
           resp.status_code,
           Date.now() - t0 + 'ms',
         );
+        if (maybeRedirectTopForVisitorOAuth(reqPath, resp)) {
+          return;
+        }
         port.postMessage({
           type: 'egdesk-fetch-response',
           bridgeReqId: bridgeReqId,
