@@ -8,6 +8,7 @@ self.addEventListener('install', function (event) {
 var tunnelPrefix = '';
 var scopeReady = false;
 var swTunnelId = '';
+var swDefaultProject = '';
 /** Window client id of the bootstrap shell (holds RTCPeerConnection). */
 var bridgeClientId = '';
 /** Shell-reported DC state (hint only; bridge still attempted when client exists). */
@@ -72,6 +73,9 @@ self.addEventListener('message', function (event) {
     if (data.tunnelId) {
       swTunnelId = String(data.tunnelId);
     }
+    if (typeof data.defaultProject === 'string' && data.defaultProject.trim()) {
+      swDefaultProject = data.defaultProject.trim();
+    }
     event.source && event.source.postMessage({ type: 'egdesk-tunnel-init-ack' });
     return;
   }
@@ -125,12 +129,30 @@ function tunnelPathFromUrl(url) {
   if (tunnelPrefix && tunnelPrefix !== '/') {
     if (p.length < tunnelPrefix.length) return '/';
     rest = p.slice(tunnelPrefix.length) || '/';
-  } else if (swTunnelId) {
-    var tPrefix = '/t/' + swTunnelId;
-    if (p === tPrefix) {
-      rest = '/';
-    } else if (p.startsWith(tPrefix + '/')) {
-      rest = p.slice(tPrefix.length) || '/';
+  } else {
+    if (swTunnelId) {
+      var tPrefix = '/t/' + swTunnelId;
+      if (p === tPrefix) {
+        rest = '/';
+      } else if (p.startsWith(tPrefix + '/')) {
+        rest = p.slice(tPrefix.length) || '/';
+      }
+    }
+    if (!rest.startsWith('/')) rest = '/' + rest;
+    // Mirror custom_domain_path.inject_custom_domain_project_path:
+    // on root-scope custom domains, prefix bare paths (e.g. /_next/static/..., /api/...)
+    // with /p/{defaultProject} so desktop routes them to the hosted project instead of MCP 403.
+    var pm = rest.match(/^\/p\/([^/]+)/);
+    if (pm && pm[1] && !swDefaultProject) {
+      swDefaultProject = pm[1];
+    } else if (
+      swDefaultProject &&
+      !rest.startsWith('/p/') &&
+      rest !== '/p' &&
+      !rest.startsWith('/visitor-auth/') &&
+      !rest.startsWith('/t/')
+    ) {
+      rest = '/p/' + swDefaultProject + (rest === '/' ? '' : rest);
     }
   }
   if (!rest.startsWith('/')) rest = '/' + rest;

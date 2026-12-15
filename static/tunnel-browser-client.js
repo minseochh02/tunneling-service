@@ -238,11 +238,23 @@
     return reg;
   }
 
-  function initSwBridge(reg, muxByLabel, pickTunnelDcLabel) {
-    const prefix = tunnelPrefix.endsWith('/') ? tunnelPrefix.slice(0, -1) : tunnelPrefix;
+  function extractDefaultProject() {
+    const m = (tunnelPath || '').match(/^\/p\/([^/?#]+)/);
+    return m && m[1] ? m[1] : '';
+  }
 
+  function swInitPayload() {
+    return {
+      type: 'egdesk-tunnel-init',
+      tunnelPrefix: normalizePrefix(),
+      tunnelId: tunnelId,
+      defaultProject: extractDefaultProject(),
+    };
+  }
+
+  function initSwBridge(reg, muxByLabel, pickTunnelDcLabel) {
     function bindWorker(worker) {
-      worker.postMessage({ type: 'egdesk-tunnel-init', tunnelPrefix: normalizePrefix(), tunnelId: tunnelId });
+      worker.postMessage(swInitPayload());
     }
 
     if (reg.active) {
@@ -438,7 +450,7 @@
         console.warn('[egdesk-bridge] defer reregister', reason || '', 'dc_open=false');
         return false;
       }
-      worker.postMessage({ type: 'egdesk-tunnel-init', tunnelPrefix: normalizePrefix() });
+      worker.postMessage(swInitPayload());
       const ack = await postBridgeHostToSw(worker);
       notifySwDcState(worker, true);
       console.log(
@@ -491,7 +503,7 @@
     const attempts = 4;
     for (let i = 0; i < attempts; i++) {
       const worker = await waitForSwController(reg);
-      worker.postMessage({ type: 'egdesk-tunnel-init', tunnelPrefix: normalizePrefix() });
+      worker.postMessage(swInitPayload());
       const ack = await postBridgeHostToSw(worker);
       if (ack) {
         notifySwDcState(worker, true);
@@ -525,7 +537,7 @@
       installEarlySwHooks(reg);
       const earlyWorker = reg.active || navigator.serviceWorker.controller;
       if (earlyWorker) {
-        earlyWorker.postMessage({ type: 'egdesk-tunnel-init', tunnelPrefix: normalizePrefix() });
+        earlyWorker.postMessage(swInitPayload());
       }
       const { apiDc, assetsDc, pc } = await connectWebRtc(bootstrap, dcLabels, dualDc);
       shellSession.apiDc = apiDc;
