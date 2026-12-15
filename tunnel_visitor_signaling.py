@@ -13,6 +13,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+import httpx
 from fastapi import WebSocket
 
 from tunnel_webrtc_backhaul import CAP_SIGNALING, pack_webrtc_signal_envelope, parse_webrtc_signal_payload
@@ -29,16 +30,20 @@ def visitor_peer_id(session_id: str) -> str:
     return f"{VISITOR_PEER_PREFIX}{sid}"
 
 
+_cf_turn_cache: tuple[float, list[dict[str, Any]]] | None = None
+
+
 def ice_servers_public() -> list[dict[str, Any]]:
     servers: list[dict[str, Any]] = []
-    stun = (
+    raw_urls = (
         os.getenv("MESH_TURN_URLS")
         or os.getenv("TURN_URLS")
-        or "stun:stun.l.google.com:19302"
+        or ""
     ).strip()
     turn_user = (os.getenv("MESH_TURN_USERNAME") or os.getenv("TURN_USERNAME") or "").strip()
     turn_cred = (os.getenv("MESH_TURN_CREDENTIAL") or os.getenv("TURN_CREDENTIAL") or "").strip()
-    for part in stun.split(","):
+    has_stun = False
+    for part in raw_urls.split(","):
         url = part.strip()
         if not url:
             continue
@@ -50,10 +55,62 @@ def ice_servers_public() -> list[dict[str, Any]]:
                 entry["credential"] = turn_cred
             servers.append(entry)
         else:
+            if url.startswith("stun:") or url.startswith("stuns:"):
+                has_stun = True
             servers.append({"urls": url})
-    if not servers:
-        servers.append({"urls": "stun:stun.l.google.com:19302"})
+    if not has_stun:
+        servers.insert(0, {"urls": "stun:stun.l.google.com:19302"})
     return servers
+
+
+async def resolve_ice_servers_public() -> list[dict[str, Any]]:
+    """
+    Resolve ICE servers for visitor browsers.
+    Prefers Cloudflare Realtime TURN (ephemeral credentials) when
+    CLOUDFLARE_TURN_KEY_ID + CLOUDFLARE_TURN_API_TOKEN are set; falls back to
+    static MESH_TURN_* / Google STUN.
+    """
+    global _cf_turn_cache
+    key_id = (os.getenv("CLOUDFLARE_TURN_KEY_ID") or "").strip()
+    api_token = (os.getenv("CLOUDFLARE_TURN_API_TOKEN") or "").strip()
+    if not key_id or not api_token:
+        return ice_servers_public()
+
+    now = time.time()
+    if _cf_turn_cache is not None and _cf_turn_cache[0] > now:
+        return _cf_turn_cache[1]
+
+    ttl_raw = (os.getenv("CLOUDFLARE_TURN_TTL") or "86400").strip()
+    try:
+        ttl = max(300, min(86400, int(ttl_raw)))
+    except ValueError:
+        ttl = 86400
+
+    url = f"https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers"
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.post(
+                url,
+                headers={
+                    "Authorization": f"Bearer {api_token}",
+                    "Content-Type": "application/json",
+                },
+                json={"ttl": ttl},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            raw_servers = data.get("iceServers")
+            if isinstance(raw_servers, dict):
+                raw_servers = [raw_servers]
+            if isinstance(raw_servers, list) and raw_servers:
+                # Cache for at most 1 hour (or half the credential TTL, whichever is shorter)
+                cache_for = min(3600, max(60, ttl // 2))
+                _cf_turn_cache = (now + cache_for, raw_servers)
+                return raw_servers
+    except Exception as exc:
+        print(f"⚠️ Cloudflare TURN credential fetch failed; falling back to static ICE: {exc}")
+
+    return ice_servers_public()
 
 
 def gateway_visitor_capabilities() -> list[str]:
@@ -119,6 +176,7 @@ def build_bootstrap_payload(
     request_host: str,
     tunnel_path: str,
     legacy_https_proxy: bool = True,
+    ice_servers: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     scheme = "wss"
     ws_url = f"{scheme}://{request_host}/tunnel/visitor/signal?tunnel_id={tunnel_id}&session={session.session_id}"
@@ -133,7 +191,7 @@ def build_bootstrap_payload(
             "websocket_url": ws_url,
             "subprotocol": "egdesk-tunnel-signal-v1",
         },
-        "ice_servers": ice_servers_public(),
+        "ice_servers": ice_servers if ice_servers is not None else ice_servers_public(),
         "capabilities": ["body_base64", "body_gzip", "dc_binary_frame", "sse_by_accept"],
         "legacy_https_proxy": legacy_https_proxy,
     }

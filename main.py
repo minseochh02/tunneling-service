@@ -71,6 +71,7 @@ from tunnel_visitor_signaling import (
     CAP_VISITOR_SIGNALING,
     bind_visitor_websocket,
     build_bootstrap_payload,
+    resolve_ice_servers_public,
     create_visitor_session,
     drop_visitor_websocket,
     gateway_visitor_capabilities,
@@ -3397,12 +3398,14 @@ async def tunnel_webrtc_bootstrap(tunnel_id: str, request: Request, session: str
         sess = create_visitor_session(tunnel_id)
     raw_path = request.query_params.get("path") or "/"
     host = request.headers.get("host", "tunneling-service.onrender.com")
+    ice_servers = await resolve_ice_servers_public()
     payload = build_bootstrap_payload(
         tunnel_id=tunnel_id,
         session=sess,
         provider_device_id=provider_device,
         request_host=host,
         tunnel_path=raw_path,
+        ice_servers=ice_servers,
     )
     return JSONResponse(content=payload)
 
