@@ -645,5 +645,14 @@ self.addEventListener('fetch', function (event) {
   if (!scopeReady || !pathUnderTunnel(event.request.url)) return;
   if (shouldBypass(event.request.url)) return;
   if (event.request.method === 'OPTIONS') return;
+  // Let top-level document navigations bypass the SW completely so Chromium sends
+  // native Sec-Fetch-Dest: document (instead of empty) and receives the WebRTC shell.
+  if (event.request.mode === 'navigate' && event.request.destination === 'document') {
+    if (bridgeClientId && event.clientId && event.clientId === bridgeClientId) {
+      bridgeClientId = '';
+      bridgeDcOpen = false;
+    }
+    return;
+  }
   event.respondWith(handleTunnelFetch(event));
 });
