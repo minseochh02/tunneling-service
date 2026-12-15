@@ -133,10 +133,10 @@ function isStaticLegacyFallbackPath(tunnelPath) {
 }
 
 /**
- * SSE / long-poll: use gateway WSS streaming (desktop stream_chunk), not HTTP-over-DC.
+ * SSE / long-poll detection (used for WebRTC DC streaming and fallback).
  * Matches tunnel-stream-request.ts / TunnelDcProtocol.isStreamHttpRequest.
  */
-function isSseGatewayBypassRequest(request, tunnelPath) {
+function isSseStreamRequest(request, tunnelPath) {
   if (isEgdeskMcpProxyPath(tunnelPath)) {
     return false;
   }
@@ -552,23 +552,14 @@ async function handleTunnelFetch(event) {
     return networkFetch(event.request);
   }
 
-  if (isSseGatewayBypassRequest(event.request, tunnelPath)) {
-    console.log(
-      '[egdesk-sw] SSE/long-poll → gateway WSS (not WebRTC HTTP bridge)',
-      event.request.method,
-      tunnelPath,
-    );
-    return networkFetch(event.request);
-  }
-
   var bridgeClient = await pickBridgeClientWithGrace();
   if (!bridgeClient) {
     if (isEgdeskMcpProxyPath(tunnelPath)) {
       return proxyRequiresWebrtcResponse(tunnelPath, 'no_bridge_host');
     }
-    if (isStaticLegacyFallbackPath(tunnelPath)) {
+    if (isStaticLegacyFallbackPath(tunnelPath) || isSseStreamRequest(event.request, tunnelPath)) {
       console.warn(
-        '[egdesk-sw] static → gateway WSS fallback (no bridge host)',
+        '[egdesk-sw] static/SSE → gateway WSS fallback (no bridge host)',
         event.request.method,
         tunnelPath,
       );
@@ -619,7 +610,7 @@ async function handleTunnelFetch(event) {
       );
       return networkFetch(event.request);
     }
-    if (isSseGatewayBypassRequest(event.request, tunnelPath)) {
+    if (isSseStreamRequest(event.request, tunnelPath)) {
       console.warn(
         '[egdesk-sw] SSE → gateway WSS fallback after bridge error',
         event.request.method,

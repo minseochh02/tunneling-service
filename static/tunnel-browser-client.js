@@ -261,6 +261,16 @@
       const data = ev.data;
       if (!data || typeof data !== 'object') return;
 
+      if (data.type === 'egdesk-stream-cancel') {
+        const cancelId = data.bridgeReqId;
+        if (cancelId) {
+          for (const lane of Object.keys(muxByLabel)) {
+            muxByLabel[lane].cancelStream(cancelId);
+          }
+        }
+        return;
+      }
+
       if (data.type === 'egdesk-sw-activate') {
         if (shellSession.apiDc && shellSession.apiDc.readyState === 'open') {
           void shellSession.reregisterSwBridge('sw-activate');
@@ -311,8 +321,51 @@
 
       const mU = (method || 'GET').toUpperCase();
       const dcTimeoutMs = mU === 'GET' || mU === 'HEAD' ? 11000 : 118000;
+      const streamReq =
+        Proto.isStreamHttpRequest && Proto.isStreamHttpRequest(method, reqPath, headers);
 
       try {
+        if (streamReq) {
+          await mux.httpFetch({
+            request_id: bridgeReqId || undefined,
+            method: method,
+            path: reqPath,
+            headers: headers,
+            body: bodyBuf || undefined,
+            tunnel_id: tunnelId || undefined,
+            timeoutMs: dcTimeoutMs,
+            streaming: true,
+            onStreamStart: function (meta) {
+              port.postMessage({
+                type: 'egdesk-fetch-stream-start',
+                bridgeReqId: bridgeReqId,
+                status: meta.status_code || 200,
+                headers: meta.headers || {},
+              });
+            },
+            onStreamChunk: function (chunk) {
+              var u8 = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+              var copy = u8.slice();
+              port.postMessage(
+                {
+                  type: 'egdesk-fetch-stream-chunk',
+                  bridgeReqId: bridgeReqId,
+                  body: copy,
+                },
+                [copy.buffer],
+              );
+            },
+            onStreamEnd: function () {
+              port.postMessage({
+                type: 'egdesk-fetch-stream-end',
+                bridgeReqId: bridgeReqId,
+              });
+            },
+          });
+          console.log('[egdesk-bridge] stream ok', bridgeReqId, method, reqPath, Date.now() - t0 + 'ms');
+          return;
+        }
+
         const resp = await mux.httpFetch({
           request_id: bridgeReqId || undefined,
           method: method,
