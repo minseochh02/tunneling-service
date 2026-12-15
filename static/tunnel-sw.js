@@ -138,6 +138,8 @@ function shouldBypass(url) {
   if (u.pathname.indexOf('/webrtc-bootstrap') >= 0) return true;
   if (u.pathname.endsWith('/egdesk-tunnel-sw.js')) return true;
   if (u.pathname.indexOf('/static/') === 0) return true;
+  // Gateway-handled OAuth bounce / callback routes must hit Render directly, never the WebRTC bridge.
+  if (u.pathname.indexOf('/visitor-auth/') >= 0) return true;
   return false;
 }
 
