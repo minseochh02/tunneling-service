@@ -71,6 +71,7 @@
    */
   var STREAM_SEGMENT_RE = /(?:^|\/)(?:sse|stream)\/?$/;
 
+  /** Used by tunnel-sw.js to route SSE to gateway WSS, not HTTP-over-DC. */
   function isStreamHttpRequest(method, path, headers) {
     var m = (method || 'GET').toUpperCase();
     if (m !== 'GET' && m !== 'HEAD') return false;

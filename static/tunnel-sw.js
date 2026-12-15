@@ -132,6 +132,25 @@ function isStaticLegacyFallbackPath(tunnelPath) {
   return false;
 }
 
+/**
+ * SSE / long-poll: use gateway WSS streaming (desktop stream_chunk), not HTTP-over-DC.
+ * Matches tunnel-stream-request.ts / TunnelDcProtocol.isStreamHttpRequest.
+ */
+function isSseGatewayBypassRequest(request, tunnelPath) {
+  if (isEgdeskMcpProxyPath(tunnelPath)) {
+    return false;
+  }
+  var headers = {};
+  request.headers.forEach(function (v, k) {
+    headers[k] = v;
+  });
+  var Proto = self.TunnelDcProtocol;
+  if (Proto && Proto.isStreamHttpRequest) {
+    return Proto.isStreamHttpRequest(request.method, tunnelPath, headers);
+  }
+  return false;
+}
+
 /** Reload / top-level document navigation → let network serve a fresh bootstrap shell. */
 async function isTopLevelDocumentNavigation(event) {
   if (event.request.mode !== 'navigate') {
@@ -533,6 +552,15 @@ async function handleTunnelFetch(event) {
     return networkFetch(event.request);
   }
 
+  if (isSseGatewayBypassRequest(event.request, tunnelPath)) {
+    console.log(
+      '[egdesk-sw] SSE/long-poll → gateway WSS (not WebRTC HTTP bridge)',
+      event.request.method,
+      tunnelPath,
+    );
+    return networkFetch(event.request);
+  }
+
   var bridgeClient = await pickBridgeClientWithGrace();
   if (!bridgeClient) {
     if (isEgdeskMcpProxyPath(tunnelPath)) {
@@ -586,6 +614,14 @@ async function handleTunnelFetch(event) {
     if (isStaticLegacyFallbackPath(tunnelPath)) {
       console.warn(
         '[egdesk-sw] static asset → gateway WSS fallback',
+        event.request.method,
+        tunnelPath,
+      );
+      return networkFetch(event.request);
+    }
+    if (isSseGatewayBypassRequest(event.request, tunnelPath)) {
+      console.warn(
+        '[egdesk-sw] SSE → gateway WSS fallback after bridge error',
         event.request.method,
         tunnelPath,
       );
