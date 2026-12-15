@@ -20,8 +20,8 @@ var BRIDGE_REPLY_POST_MS = 120000;
 /** Boot grace: WebRTC shell may still be registering bridge-host after SW activate. */
 var BRIDGE_HOST_GRACE_MS = 5000;
 
-/** Content-hashed Next static chunks — safe to cache across reloads (no WebRTC re-fetch). */
-var NEXT_STATIC_CACHE = 'egdesk-tunnel-next-static-v1';
+/** Content-hashed immutable Next prod static chunks — safe to cache across reloads. */
+var NEXT_STATIC_CACHE = 'egdesk-tunnel-next-static-v2';
 
 function syncPrefixFromScope() {
   try {
@@ -52,12 +52,31 @@ function notifyClientsSwActivated() {
 
 self.addEventListener('activate', function (event) {
   event.waitUntil(
-    self.clients.claim().then(function () {
-      syncPrefixFromScope();
-      bridgeClientId = '';
-      bridgeDcOpen = false;
-      return notifyClientsSwActivated();
-    }),
+    caches
+      .keys()
+      .then(function (keys) {
+        return Promise.all(
+          keys
+            .filter(function (k) {
+              return k.indexOf('egdesk-tunnel-next-static-') === 0 && k !== NEXT_STATIC_CACHE;
+            })
+            .map(function (k) {
+              return caches.delete(k);
+            }),
+        );
+      })
+      .catch(function () {
+        /* ignore */
+      })
+      .then(function () {
+        return self.clients.claim();
+      })
+      .then(function () {
+        syncPrefixFromScope();
+        bridgeClientId = '';
+        bridgeDcOpen = false;
+        return notifyClientsSwActivated();
+      }),
   );
 });
 
@@ -590,11 +609,16 @@ async function cachedOrBridgeFetch(request, timeoutMs) {
     response &&
     response.ok
   ) {
-    try {
-      var cacheStore = await caches.open(NEXT_STATIC_CACHE);
-      await cacheStore.put(request, response.clone());
-    } catch (_) {
-      /* ignore quota / opaque errors */
+    // Only cache immutable production chunks — never cache Next.js dev chunks
+    // (which send Cache-Control: no-cache, must-revalidate and change across restarts).
+    var cc = (response.headers.get('cache-control') || '').toLowerCase();
+    if (cc.indexOf('immutable') >= 0) {
+      try {
+        var cacheStore = await caches.open(NEXT_STATIC_CACHE);
+        await cacheStore.put(request, response.clone());
+      } catch (_) {
+        /* ignore quota / opaque errors */
+      }
     }
   }
   return response;
