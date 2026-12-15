@@ -238,6 +238,221 @@
     return reg;
   }
 
+  // Virtual cookie jar for WebRTC DC: Service Workers cannot read outbound Cookie
+  // headers or apply inbound Set-Cookie headers on synthetic Responses.
+  const COOKIE_JAR_KEY = 'egdesk_dc_cookies_v1:' + (tunnelId || window.location.host);
+  let memCookieJar = Object.create(null);
+
+  function loadCookieJar() {
+    const merged = Object.create(null);
+    const now = Date.now();
+    for (const store of [window.localStorage, window.sessionStorage]) {
+      if (!store) continue;
+      try {
+        const raw = store.getItem(COOKIE_JAR_KEY);
+        if (!raw) continue;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') continue;
+        for (const k of Object.keys(parsed)) {
+          const item = parsed[k];
+          if (!item || typeof item.value !== 'string') continue;
+          if (typeof item.expiresAt === 'number' && item.expiresAt <= now) continue;
+          merged[k] = item;
+        }
+      } catch (_) {
+        /* storage blocked */
+      }
+    }
+    for (const k of Object.keys(memCookieJar)) {
+      const item = memCookieJar[k];
+      if (!item || (typeof item.expiresAt === 'number' && item.expiresAt <= now)) {
+        delete memCookieJar[k];
+        continue;
+      }
+      merged[k] = item;
+    }
+    return merged;
+  }
+
+  function saveCookieJar(jar) {
+    memCookieJar = jar;
+    const persistent = Object.create(null);
+    const session = Object.create(null);
+    const now = Date.now();
+    for (const k of Object.keys(jar)) {
+      const item = jar[k];
+      if (!item) continue;
+      if (typeof item.expiresAt === 'number') {
+        if (item.expiresAt <= now) continue;
+        persistent[k] = item;
+      } else {
+        session[k] = item;
+      }
+    }
+    try {
+      window.localStorage && window.localStorage.setItem(COOKIE_JAR_KEY, JSON.stringify(persistent));
+    } catch (_) {
+      /* ignore */
+    }
+    try {
+      window.sessionStorage && window.sessionStorage.setItem(COOKIE_JAR_KEY, JSON.stringify(session));
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  function splitSetCookieHeader(raw) {
+    if (!raw) return [];
+    if (Array.isArray(raw)) {
+      return raw.flatMap((item) => splitSetCookieHeader(item));
+    }
+    const str = String(raw);
+    const parts = [];
+    let start = 0;
+    let inExpires = false;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === ';') {
+        inExpires = false;
+        const rest = str.slice(i + 1).trimStart();
+        if (/^expires=/i.test(rest)) {
+          inExpires = true;
+        }
+      } else if (ch === ',' && !inExpires) {
+        const after = str.slice(i + 1).trimStart();
+        // Start of a new cookie: token=value before any ';'
+        if (/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+=/.test(after)) {
+          const piece = str.slice(start, i).trim();
+          if (piece) parts.push(piece);
+          start = i + 1;
+        }
+      }
+    }
+    const tail = str.slice(start).trim();
+    if (tail) parts.push(tail);
+    return parts;
+  }
+
+  function ingestSetCookies(respHeaders) {
+    if (!respHeaders || typeof respHeaders !== 'object') return;
+    const raw = respHeaders['set-cookie'] || respHeaders['Set-Cookie'];
+    if (!raw) return;
+    const list = splitSetCookieHeader(raw);
+    if (!list.length) return;
+    const jar = loadCookieJar();
+    const now = Date.now();
+    let changed = false;
+
+    for (const entry of list) {
+      const segs = entry.split(';').map((s) => s.trim()).filter(Boolean);
+      if (!segs.length) continue;
+      const eqIdx = segs[0].indexOf('=');
+      if (eqIdx <= 0) continue;
+      const name = segs[0].slice(0, eqIdx).trim();
+      const value = segs[0].slice(eqIdx + 1).trim();
+      if (!name) continue;
+
+      let cookiePath = '/';
+      let expiresAt = null;
+      let httpOnly = false;
+      let deleted = false;
+
+      for (let i = 1; i < segs.length; i++) {
+        const attr = segs[i];
+        const aEq = attr.indexOf('=');
+        const aKey = (aEq >= 0 ? attr.slice(0, aEq) : attr).trim().toLowerCase();
+        const aVal = aEq >= 0 ? attr.slice(aEq + 1).trim() : '';
+        if (aKey === 'path' && aVal) {
+          cookiePath = aVal;
+        } else if (aKey === 'max-age') {
+          const sec = Number(aVal);
+          if (!Number.isNaN(sec)) {
+            if (sec <= 0) {
+              deleted = true;
+            } else {
+              expiresAt = now + sec * 1000;
+            }
+          }
+        } else if (aKey === 'expires' && aVal && expiresAt === null) {
+          const ts = Date.parse(aVal);
+          if (!Number.isNaN(ts)) {
+            if (ts <= now) {
+              deleted = true;
+            } else {
+              expiresAt = ts;
+            }
+          }
+        } else if (aKey === 'httponly') {
+          httpOnly = true;
+        }
+      }
+
+      if (deleted) {
+        delete jar[name];
+      } else {
+        jar[name] = { value: value, path: cookiePath, expiresAt: expiresAt, httpOnly: httpOnly };
+      }
+      changed = true;
+
+      if (!httpOnly) {
+        try {
+          document.cookie = entry;
+        } catch (_) {
+          /* ignore */
+        }
+      }
+    }
+
+    if (changed) {
+      saveCookieJar(jar);
+    }
+  }
+
+  function cookiePathMatches(cookiePath, reqPath) {
+    if (!cookiePath || cookiePath === '/') return true;
+    const cleanReq = (reqPath || '/').split('?')[0];
+    const cleanCookie = cookiePath.endsWith('/') && cookiePath.length > 1
+      ? cookiePath.slice(0, -1)
+      : cookiePath;
+    if (cleanReq === cleanCookie || cleanReq.startsWith(cleanCookie + '/')) return true;
+    // Also match when cookiePath includes /t/{tunnelId} prefix or strips /p/{project}
+    const stripped = cleanCookie.replace(/^\/t\/[^/]+/, '') || '/';
+    if (stripped === '/' || cleanReq === stripped || cleanReq.startsWith(stripped + '/')) return true;
+    const projStripped = cleanReq.replace(/^\/p\/[^/]+/, '') || '/';
+    if (projStripped === cleanCookie || projStripped.startsWith(cleanCookie + '/')) return true;
+    return false;
+  }
+
+  function buildCookieHeaderForPath(reqPath) {
+    const out = Object.create(null);
+    try {
+      const docCookies = document.cookie || '';
+      if (docCookies) {
+        for (const pair of docCookies.split(';')) {
+          const idx = pair.indexOf('=');
+          if (idx <= 0) continue;
+          const k = pair.slice(0, idx).trim();
+          const v = pair.slice(idx + 1).trim();
+          if (k) out[k] = v;
+        }
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    const jar = loadCookieJar();
+    const now = Date.now();
+    for (const k of Object.keys(jar)) {
+      const item = jar[k];
+      if (!item || (typeof item.expiresAt === 'number' && item.expiresAt <= now)) continue;
+      if (cookiePathMatches(item.path, reqPath)) {
+        out[k] = item.value;
+      }
+    }
+    const keys = Object.keys(out);
+    if (!keys.length) return '';
+    return keys.map((k) => k + '=' + out[k]).join('; ');
+  }
+
   function extractDefaultProject() {
     const m = (tunnelPath || '').match(/^\/p\/([^/?#]+)/);
     return m && m[1] ? m[1] : '';
@@ -300,6 +515,12 @@
       const bridgeReqId = data.bridgeReqId || '';
       const method = data.method || 'GET';
       const reqPath = data.path || '/';
+      if (!headers['cookie'] && !headers['Cookie']) {
+        const cookieHeader = buildCookieHeaderForPath(reqPath);
+        if (cookieHeader) {
+          headers['cookie'] = cookieHeader;
+        }
+      }
       const bodyBuf = data.body;
       const bodyLen =
         bodyBuf && bodyBuf.byteLength !== undefined ? bodyBuf.byteLength : bodyBuf ? bodyBuf.size || 0 : 0;
@@ -349,6 +570,7 @@
             timeoutMs: dcTimeoutMs,
             streaming: true,
             onStreamStart: function (meta) {
+              ingestSetCookies(meta.headers);
               port.postMessage({
                 type: 'egdesk-fetch-stream-start',
                 bridgeReqId: bridgeReqId,
@@ -388,6 +610,7 @@
           tunnel_id: tunnelId || undefined,
           timeoutMs: dcTimeoutMs,
         });
+        ingestSetCookies(resp.headers);
         console.log(
           '[egdesk-bridge] ok',
           bridgeReqId,
