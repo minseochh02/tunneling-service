@@ -536,12 +536,13 @@
 
       const headers = data.headers || {};
       headers['x-forwarded-host'] = window.location.host;
-      if (!headers['origin'] && !headers['Origin']) {
-        headers['origin'] = window.location.origin;
-      }
       headers['x-egdesk-tunnel-bridge'] = '1';
       const bridgeReqId = data.bridgeReqId || '';
       const method = data.method || 'GET';
+      const mUpper = method.toUpperCase();
+      if (mUpper !== 'GET' && mUpper !== 'HEAD' && !headers['origin'] && !headers['Origin']) {
+        headers['origin'] = window.location.origin;
+      }
       const reqPath = data.path || '/';
       if (!headers['cookie'] && !headers['Cookie']) {
         const cookieHeader = buildCookieHeaderForPath(reqPath);
