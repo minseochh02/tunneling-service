@@ -33,6 +33,9 @@ function syncPrefixFromScope() {
   }
 }
 
+// Restore tunnelPrefix / scopeReady immediately when the browser wakes a terminated SW.
+syncPrefixFromScope();
+
 function notifyClientsSwActivated() {
   return self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (clients) {
     clients.forEach(function (c) {
@@ -77,8 +80,15 @@ self.addEventListener('message', function (event) {
     return;
   }
   if (data.type === 'egdesk-bridge-dc') {
-    if (event.source && bridgeClientId && event.source.id === bridgeClientId) {
-      bridgeDcOpen = Boolean(data.open);
+    if (event.source && event.source.id) {
+      if (!bridgeClientId && data.open) {
+        bridgeClientId = event.source.id;
+        bridgeDcOpen = true;
+        syncPrefixFromScope();
+        console.log('[egdesk-sw] bridge-host self-healed from dc heartbeat client=' + bridgeClientId);
+      } else if (bridgeClientId && event.source.id === bridgeClientId) {
+        bridgeDcOpen = Boolean(data.open);
+      }
     }
   }
 });
@@ -198,6 +208,7 @@ function delayMs(ms) {
 async function pickBridgeClientWithGrace() {
   var step = 50;
   var waited = 0;
+  var prompted = false;
   while (waited <= BRIDGE_HOST_GRACE_MS) {
     var client = await pickBridgeClient();
     if (client) {
@@ -205,6 +216,11 @@ async function pickBridgeClientWithGrace() {
         console.log('[egdesk-sw] bridge host ready after ' + waited + 'ms wait');
       }
       return client;
+    }
+    if (!prompted) {
+      prompted = true;
+      syncPrefixFromScope();
+      void notifyClientsSwActivated();
     }
     if (waited >= BRIDGE_HOST_GRACE_MS) {
       break;
@@ -546,9 +562,11 @@ async function handleTunnelFetch(event) {
   var tunnelPath = tunnelPathFromUrl(event.request.url);
 
   if (await isTopLevelDocumentNavigation(event)) {
-    // New document (shell, legacy ?egdesk_transport=legacy, or WSS HTML) — drop stale shell pin.
-    bridgeClientId = '';
-    bridgeDcOpen = false;
+    // Only drop the pinned shell if the pinned shell tab itself is reloading/navigating away.
+    if (bridgeClientId && event.clientId && event.clientId === bridgeClientId) {
+      bridgeClientId = '';
+      bridgeDcOpen = false;
+    }
     return networkFetch(event.request);
   }
 
