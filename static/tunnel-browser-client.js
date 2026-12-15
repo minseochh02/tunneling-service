@@ -580,7 +580,8 @@
       }
       const iframe = document.createElement('iframe');
       iframe.title = 'Hosted application';
-      iframe.sandbox = 'allow-scripts allow-same-origin allow-forms allow-popups allow-downloads';
+      iframe.sandbox =
+        'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-top-navigation allow-top-navigation-by-user-activation';
       iframe.style.cssText = 'width:100%;height:100vh;border:0;display:block';
       frameHost.innerHTML = '';
       frameHost.appendChild(iframe);
