@@ -143,14 +143,56 @@
     this.chunkSize = CHUNK_DEFAULT;
   }
 
+  TunnelDcMux.prototype._tryCompleteBuffered = function (id, p) {
+    if (!p || p.streaming || !p.metaReceived) return false;
+    var expected = p.bodyLength || 0;
+    if (expected === 0) {
+      if (!p.endReceived) return false;
+      return this._finalizeBuffered(id, p, new Uint8Array(0));
+    }
+    if (p.receivedBytes < expected) return false;
+    var ordered = [];
+    if (p.finSeq >= 0) {
+      for (var i = 0; i <= p.finSeq; i++) {
+        if (!p.chunksBySeq[i]) return false;
+        ordered.push(p.chunksBySeq[i]);
+      }
+    } else if (p.hasSeqChunks) {
+      var seqKeys = Object.keys(p.chunksBySeq).map(Number).sort(function (a, b) {
+        return a - b;
+      });
+      for (var k = 0; k < seqKeys.length; k++) {
+        if (seqKeys[k] !== k) return false;
+        ordered.push(p.chunksBySeq[k]);
+      }
+    } else {
+      ordered = p.chunks;
+    }
+    return this._finalizeBuffered(id, p, concatChunks(ordered));
+  };
+
+  TunnelDcMux.prototype._finalizeBuffered = function (id, p, body) {
+    if (p.dcWatch) clearInterval(p.dcWatch);
+    if (p.timer) clearTimeout(p.timer);
+    delete this.pending[id];
+    egdeskTrace(id, 'dc_response_complete', 'status=' + (p.status || 200) + ' body_bytes=' + body.byteLength);
+    p.resolve({
+      status_code: p.status || 200,
+      headers: p.headers || {},
+      body: body,
+    });
+    return true;
+  };
+
   TunnelDcMux.prototype._emitToWaiter = function (id, evt) {
     var p = this.pending[id];
     if (!p) return;
     if (evt.type === 'response_meta') {
       p.status = evt.status_code;
       p.headers = evt.headers || {};
-      p.chunks = [];
       p.bodyLength = evt.body_length || 0;
+      p.metaReceived = true;
+      this._tryCompleteBuffered(id, p);
     } else if (evt.type === 'response_start') {
       p.status = evt.status_code;
       p.headers = evt.headers || {};
@@ -166,7 +208,25 @@
       if (p.streaming) {
         if (p.onStreamChunk) p.onStreamChunk(evt.payload);
       } else {
-        p.chunks.push(evt.payload);
+        var seq = typeof evt.seq === 'number' ? evt.seq : -1;
+        if (seq >= 0) {
+          p.hasSeqChunks = true;
+          if (!p.chunksBySeq[seq]) {
+            p.chunksBySeq[seq] = evt.payload;
+            p.receivedBytes += evt.payload.byteLength;
+          }
+          if (evt.fin) {
+            p.finSeq = seq;
+            p.endReceived = true;
+          }
+        } else {
+          p.chunks.push(evt.payload);
+          p.receivedBytes += evt.payload.byteLength;
+          if (evt.fin) {
+            p.endReceived = true;
+          }
+        }
+        this._tryCompleteBuffered(id, p);
       }
     } else if (evt.type === 'response_end') {
       if (p.streaming) {
@@ -182,16 +242,8 @@
         });
         return;
       }
-      var body = concatChunks(p.chunks);
-      if (p.dcWatch) clearInterval(p.dcWatch);
-      clearTimeout(p.timer);
-      delete this.pending[id];
-      egdeskTrace(id, 'dc_response_complete', 'status=' + (p.status || 200) + ' body_bytes=' + body.byteLength);
-      p.resolve({
-        status_code: p.status || 200,
-        headers: p.headers || {},
-        body: body,
-      });
+      p.endReceived = true;
+      this._tryCompleteBuffered(id, p);
     } else if (evt.type === 'error') {
       if (p.dcWatch) clearInterval(p.dcWatch);
       clearTimeout(p.timer);
@@ -224,11 +276,12 @@
       if (!unpacked) return;
       var m = unpacked.meta;
       if (m.dir === 'res') {
-        this._emitToWaiter(m.id, { type: 'response_chunk', payload: unpacked.payload });
-        var pend = this.pending[m.id];
-        if (m.fin && (!pend || !pend.streaming)) {
-          this._emitToWaiter(m.id, { type: 'response_end', request_id: m.id });
-        }
+        this._emitToWaiter(m.id, {
+          type: 'response_chunk',
+          payload: unpacked.payload,
+          seq: typeof m.seq === 'number' ? m.seq : -1,
+          fin: Boolean(m.fin),
+        });
       }
     }
   };
@@ -308,6 +361,13 @@
         reject: reject,
         timer: timer,
         chunks: [],
+        chunksBySeq: Object.create(null),
+        hasSeqChunks: false,
+        receivedBytes: 0,
+        metaReceived: false,
+        bodyLength: 0,
+        endReceived: false,
+        finSeq: -1,
         streaming: streaming,
         onStreamStart: spec.onStreamStart,
         onStreamChunk: spec.onStreamChunk,
