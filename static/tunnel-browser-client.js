@@ -242,7 +242,7 @@
     const prefix = tunnelPrefix.endsWith('/') ? tunnelPrefix.slice(0, -1) : tunnelPrefix;
 
     function bindWorker(worker) {
-      worker.postMessage({ type: 'egdesk-tunnel-init', tunnelPrefix: prefix });
+      worker.postMessage({ type: 'egdesk-tunnel-init', tunnelPrefix: normalizePrefix(), tunnelId: tunnelId });
     }
 
     if (reg.active) {
@@ -421,7 +421,8 @@
   }
 
   function normalizePrefix() {
-    return tunnelPrefix.endsWith('/') ? tunnelPrefix.slice(0, -1) : tunnelPrefix;
+    const p = tunnelPrefix.endsWith('/') ? tunnelPrefix.slice(0, -1) : tunnelPrefix;
+    return p || '/';
   }
 
   const shellSession = {

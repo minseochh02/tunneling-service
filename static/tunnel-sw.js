@@ -7,6 +7,7 @@ self.addEventListener('install', function (event) {
 
 var tunnelPrefix = '';
 var scopeReady = false;
+var swTunnelId = '';
 /** Window client id of the bootstrap shell (holds RTCPeerConnection). */
 var bridgeClientId = '';
 /** Shell-reported DC state (hint only; bridge still attempted when client exists). */
@@ -23,11 +24,13 @@ var NEXT_STATIC_CACHE = 'egdesk-tunnel-next-static-v1';
 
 function syncPrefixFromScope() {
   try {
-    var p = new URL(self.registration.scope).pathname.replace(/\/$/, '');
-    if (p) {
-      tunnelPrefix = p;
-      scopeReady = true;
+    var m = (self.location && self.location.pathname || '').match(/^\/t\/([^/]+)\//);
+    if (m && m[1]) {
+      swTunnelId = decodeURIComponent(m[1]);
     }
+    var p = new URL(self.registration.scope).pathname.replace(/\/$/, '');
+    tunnelPrefix = p || '/';
+    scopeReady = true;
   } catch (_) {
     /* ignore */
   }
@@ -61,9 +64,13 @@ self.addEventListener('message', function (event) {
   var data = event.data;
   if (!data || typeof data !== 'object') return;
   if (data.type === 'egdesk-tunnel-init') {
-    if (data.tunnelPrefix) {
-      tunnelPrefix = data.tunnelPrefix;
-      scopeReady = Boolean(tunnelPrefix);
+    if (typeof data.tunnelPrefix === 'string') {
+      var norm = data.tunnelPrefix.replace(/\/$/, '');
+      tunnelPrefix = norm || '/';
+      scopeReady = true;
+    }
+    if (data.tunnelId) {
+      swTunnelId = String(data.tunnelId);
     }
     event.source && event.source.postMessage({ type: 'egdesk-tunnel-init-ack' });
     return;
@@ -94,8 +101,11 @@ self.addEventListener('message', function (event) {
 });
 
 function pathUnderTunnel(url) {
-  if (!tunnelPrefix) return false;
-  var p = new URL(url).pathname;
+  if (!scopeReady || !tunnelPrefix) return false;
+  var u = new URL(url);
+  if (self.location && u.origin !== self.location.origin) return false;
+  if (tunnelPrefix === '/') return true;
+  var p = u.pathname;
   return p === tunnelPrefix || p.startsWith(tunnelPrefix + '/');
 }
 
@@ -111,8 +121,18 @@ function shouldBypass(url) {
 function tunnelPathFromUrl(url) {
   var u = new URL(url);
   var p = u.pathname;
-  if (!tunnelPrefix || p.length < tunnelPrefix.length) return '/';
-  var rest = p.slice(tunnelPrefix.length) || '/';
+  var rest = p;
+  if (tunnelPrefix && tunnelPrefix !== '/') {
+    if (p.length < tunnelPrefix.length) return '/';
+    rest = p.slice(tunnelPrefix.length) || '/';
+  } else if (swTunnelId) {
+    var tPrefix = '/t/' + swTunnelId;
+    if (p === tPrefix) {
+      rest = '/';
+    } else if (p.startsWith(tPrefix + '/')) {
+      rest = p.slice(tPrefix.length) || '/';
+    }
+  }
   if (!rest.startsWith('/')) rest = '/' + rest;
   var q = u.search || '';
   return rest + q;
