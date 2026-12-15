@@ -321,8 +321,9 @@
 
       const mU = (method || 'GET').toUpperCase();
       const dcTimeoutMs = mU === 'GET' || mU === 'HEAD' ? 11000 : 118000;
+      const Proto = window.TunnelDcProtocol;
       const streamReq =
-        Proto.isStreamHttpRequest && Proto.isStreamHttpRequest(method, reqPath, headers);
+        Proto && Proto.isStreamHttpRequest && Proto.isStreamHttpRequest(method, reqPath, headers);
 
       try {
         if (streamReq) {
