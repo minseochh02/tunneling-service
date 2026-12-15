@@ -838,7 +838,13 @@
 
       hideProgress();
 
-      const target = absoluteTunnelUrl(tunnelPath);
+      // On root-scope custom domains, keep the visitor's actual URL (e.g. /login) in the
+      // iframe so Next.js dev-mode / root-basePath apps hydrate on the matching pathname;
+      // tunnel-sw.js transparently prefixes /p/{defaultProject} over the WebRTC DC.
+      const target =
+        normalizePrefix() === '/'
+          ? window.location.href
+          : absoluteTunnelUrl(tunnelPath);
       let frameHost = document.getElementById('egdesk-tunnel-content');
       if (!frameHost) {
         frameHost = document.createElement('div');
