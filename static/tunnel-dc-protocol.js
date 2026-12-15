@@ -18,8 +18,8 @@
     return new TextDecoder().decode(buf);
   }
 
-  function writeU16(be, val) {
-    be.setUint16(0, val, false);
+  function writeU16(be, offset, val) {
+    be.setUint16(offset, val, false);
   }
 
   function toUint8Array(payload) {
