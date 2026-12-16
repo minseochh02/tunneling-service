@@ -4675,8 +4675,16 @@ async def _handle_tunnel_request(
             streaming_request_tunnels.pop(request_id, None)
             resp_data = first_item["_non_stream_response"]
             status_code = int(resp_data.get("status_code") or 200)
-            resp_headers = dict(resp_data.get("headers") or {})
-            raw_bytes = decode_tunnel_body_bytes(resp_data)
+            resp_headers = {
+                k: v
+                for k, v in (resp_data.get("headers") or {}).items()
+                if k.lower() not in ("content-length", "transfer-encoding", "connection")
+            }
+            raw_bytes = decode_tunnel_body_bytes(
+                resp_data.get("body"),
+                resp_data.get("body_encoding"),
+                raw_body_bytes=resp_data.get("_raw_body_bytes"),
+            )
             return Response(
                 content=raw_bytes,
                 status_code=status_code,
