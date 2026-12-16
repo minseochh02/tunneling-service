@@ -96,6 +96,10 @@
 
     const ws = new WebSocket(bootstrap.signaling.websocket_url);
     await waitWsOpen(ws);
+    console.log('[egdesk-bridge] signaling ws open, provider=' + providerDevice);
+    ws.addEventListener('close', (ev) => {
+      console.warn('[egdesk-bridge] signaling ws closed code=' + ev.code + ' reason=' + (ev.reason || ''));
+    });
 
     pc.onicecandidate = (ev) => {
       if (!ev.candidate) return;
@@ -109,6 +113,17 @@
           sdpMLineIndex: ev.candidate.sdpMLineIndex,
         },
       });
+    };
+
+    const pendingIce = [];
+    let remoteDescSet = false;
+    let signalChain = Promise.resolve();
+
+    pc.oniceconnectionstatechange = () => {
+      console.log('[egdesk-bridge] iceConnectionState=' + pc.iceConnectionState);
+    };
+    pc.onconnectionstatechange = () => {
+      console.log('[egdesk-bridge] connectionState=' + pc.connectionState);
     };
 
     ws.onmessage = (ev) => {
@@ -125,17 +140,31 @@
       if (msg.type !== 'webrtc_signal' || !msg.signal) return;
       const sig = msg.signal;
       if (sig.toDeviceId !== visitorPeer) return;
-      (async () => {
+      signalChain = signalChain.then(async () => {
         if (sig.type === 'answer' && sig.sdp) {
+          console.log('[egdesk-bridge] received answer, queued_ice=' + pendingIce.length);
           await pc.setRemoteDescription(sig.sdp);
+          remoteDescSet = true;
+          while (pendingIce.length) {
+            const c = pendingIce.shift();
+            try {
+              await pc.addIceCandidate(c);
+            } catch (e) {
+              console.warn('addIceCandidate (queued)', e);
+            }
+          }
         } else if (sig.type === 'ice' && sig.candidate) {
+          if (!remoteDescSet) {
+            pendingIce.push(sig.candidate);
+            return;
+          }
           try {
             await pc.addIceCandidate(sig.candidate);
           } catch (e) {
             console.warn('addIceCandidate', e);
           }
         }
-      })();
+      });
     };
 
     const offer = await pc.createOffer();
