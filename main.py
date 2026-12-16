@@ -447,6 +447,9 @@ async def _process_tunnel_client_message(data: dict, tunnel_id: str) -> None:
         if request_id in pending_requests:
             print(f"✅ Resolving pending request {request_id}")
             pending_requests[request_id].set_result(data)
+        elif request_id in streaming_requests:
+            print(f"✅ Forwarding non-stream response ({data.get('status_code')}) to SSE waiter {request_id}")
+            await streaming_requests[request_id].put({"_non_stream_response": data})
         else:
             print(f"⚠️  Received response for unknown request: {request_id}")
     elif msg_type == "stream_chunk":
@@ -4646,22 +4649,52 @@ async def _handle_tunnel_request(
         stream_queue = asyncio.Queue()
         streaming_requests[request_id] = stream_queue
         streaming_request_tunnels[request_id] = tunnel_id
-        
+
+        # Send request to desktop first and wait briefly for the first frame so that
+        # non-streaming rejections (e.g. 401/403 from a disabled /api/egdesk/user-data/sse
+        # route) return their real HTTP status instead of a fake 200 text/event-stream.
+        await _send_tunnel_request_frame(
+            websocket,
+            tunnel_id=tunnel_id,
+            request_meta=request_meta,
+            raw_body=raw_request_body,
+            content_type=request_content_type,
+        )
+        print(f"📡 SSE stream started: {request_id}")
+
+        first_item = None
+        has_first_item = False
+        try:
+            first_item = await asyncio.wait_for(stream_queue.get(), timeout=2.0)
+            has_first_item = True
+        except asyncio.TimeoutError:
+            pass
+
+        if has_first_item and isinstance(first_item, dict) and "_non_stream_response" in first_item:
+            streaming_requests.pop(request_id, None)
+            streaming_request_tunnels.pop(request_id, None)
+            resp_data = first_item["_non_stream_response"]
+            status_code = int(resp_data.get("status_code") or 200)
+            resp_headers = dict(resp_data.get("headers") or {})
+            raw_bytes = decode_tunnel_body_bytes(resp_data)
+            return Response(
+                content=raw_bytes,
+                status_code=status_code,
+                headers=resp_headers,
+            )
+
         # Track if client disconnected
         client_disconnected = asyncio.Event()
         
         async def stream_generator():
             try:
-                # Send request to client
-                await _send_tunnel_request_frame(
-                    websocket,
-                    tunnel_id=tunnel_id,
-                    request_meta=request_meta,
-                    raw_body=raw_request_body,
-                    content_type=request_content_type,
-                )
-                print(f"📡 SSE stream started: {request_id}")
-                
+                if has_first_item:
+                    if first_item is None:
+                        print(f"📡 SSE stream ended by server: {request_id}")
+                        return
+                    if isinstance(first_item, dict) and "body" in first_item:
+                        yield first_item["body"]
+
                 # Stream responses as they come (indefinitely until client disconnects)
                 while not client_disconnected.is_set():
                     try:
@@ -4671,6 +4704,9 @@ async def _handle_tunnel_request(
                         if chunk_data is None:
                             # End of stream signal from client
                             print(f"📡 SSE stream ended by server: {request_id}")
+                            break
+
+                        if isinstance(chunk_data, dict) and "_non_stream_response" in chunk_data:
                             break
                         
                         # Yield the chunk body
