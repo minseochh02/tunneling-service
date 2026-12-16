@@ -388,12 +388,33 @@
         else if (spec.body instanceof ArrayBuffer) bodyLen = spec.body.byteLength;
       }
 
+      // Split ?query into query_params (matching gateway WSS request shape) so desktop
+      // coding-request-router.ts preserves query parameters (?_rsc=..., ?tab=..., etc.)
+      // instead of stripping them in validateAndNormalizeProjectSubPath.
+      var rawPath = spec.path || '/';
+      var qIdx = rawPath.indexOf('?');
+      var cleanPath = qIdx >= 0 ? rawPath.slice(0, qIdx) || '/' : rawPath;
+      var queryParams = undefined;
+      if (qIdx >= 0) {
+        var sp = new URLSearchParams(rawPath.slice(qIdx + 1));
+        var qp = {};
+        var hasQp = false;
+        sp.forEach(function (val, key) {
+          qp[key] = val;
+          hasQp = true;
+        });
+        if (hasQp) {
+          queryParams = qp;
+        }
+      }
+
       var meta = {
         v: 2,
         type: 'request',
         request_id: id,
         method: (spec.method || 'GET').toUpperCase(),
-        path: spec.path,
+        path: cleanPath,
+        query_params: queryParams,
         headers: spec.headers || {},
         tunnel_id: spec.tunnel_id,
         body_length: bodyLen,
