@@ -181,6 +181,7 @@
     } else {
       await waitDcOpen(apiDc, 120000);
     }
+    console.log('[egdesk-bridge] data channel open');
 
     ws.onclose = () => pc.close();
 
@@ -762,13 +763,25 @@
   async function waitForSwController(reg) {
     await navigator.serviceWorker.ready;
     if (!navigator.serviceWorker.controller) {
+      // On Shift+Reload (hard refresh), navigator.serviceWorker.controller stays null for
+      // the parent page's lifetime even though reg.active is ready (and the child iframe
+      // will still be controlled by reg.active). Wait briefly for clients.claim() on first
+      // install, then fall back to reg.active instead of hanging forever.
       await new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(t);
+          navigator.serviceWorker.removeEventListener('controllerchange', onChange);
+          resolve();
+        };
         const onChange = () => {
           if (navigator.serviceWorker.controller) {
-            navigator.serviceWorker.removeEventListener('controllerchange', onChange);
-            resolve();
+            finish();
           }
         };
+        const t = setTimeout(finish, reg.active ? 500 : 5000);
         navigator.serviceWorker.addEventListener('controllerchange', onChange);
       });
     }
