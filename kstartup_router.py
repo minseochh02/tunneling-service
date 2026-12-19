@@ -13,7 +13,7 @@ import os
 import re
 from datetime import date
 from typing import Any
-from urllib.parse import quote, unquote, urlencode
+from urllib.parse import quote, unquote
 
 import httpx
 from fastapi import APIRouter, Request
@@ -21,8 +21,9 @@ from fastapi.responses import JSONResponse
 
 from gateway_security import egdesk_api_key_is_registered
 
-KSTARTUP_BASE = "https://apis.data.go.kr/B552735/kisedKstartupService01"
-ANNOUNCE_OP = "getAnnouncementInformation01"
+# Portal 활용신청 (2026+): kisedKstartupService02 / getAnnouncementInformation02
+KSTARTUP_BASE = "https://apis.data.go.kr/B552735/kisedKstartupService02"
+ANNOUNCE_OP = "getAnnouncementInformation02"
 KSTARTUP_APPLY_URL = "https://www.data.go.kr/data/15125364/openapi.do"
 DETAIL_URL = "https://www.k-startup.go.kr/web/contents/bizpbanc-ongoing.do?schM=view&pbancSn={sn}"
 
@@ -190,7 +191,7 @@ def _is_open(rec: dict, today: date | None = None) -> bool:
 
 
 def _detail_url(rec: dict, sn: str) -> str:
-    url = _pick(rec, ("detl_pg_url", "pbanc_url", "pblancUrl", "url"))
+    url = _pick(rec, ("biz_aply_url", "detl_pg_url", "pbanc_url", "pblancUrl", "url"))
     if url and "k-startup.go.kr" in url.lower():
         return url
     return DETAIL_URL.format(sn=quote(str(sn), safe=""))
@@ -281,7 +282,7 @@ def _build_cond_params(args: dict) -> dict[str, str]:
         cond["cond[supt_regin::LIKE]"] = region
     category = str(args.get("supportCategory") or "").strip()
     if category:
-        cond["cond[supt_biz_clsfc::EQ]"] = category
+        cond["cond[supt_biz_clsfc::LIKE]"] = category
     if args.get("integratedOnly") is True:
         cond["cond[intg_pbanc_yn::EQ]"] = "Y"
     rip = args.get("recruitmentInProgress")
@@ -311,6 +312,28 @@ def _matches_query(item: dict, query: str) -> bool:
     return q in hay
 
 
+def _api_error_message(payload: Any, text: str) -> str | None:
+    if isinstance(payload, dict):
+        svc = payload.get("OpenAPI_ServiceResponse")
+        if isinstance(svc, dict):
+            header = svc.get("cmmMsgHeader") or svc.get("header")
+            if isinstance(header, dict):
+                auth = str(header.get("returnAuthMsg") or header.get("errMsg") or "").strip()
+                code = str(header.get("returnReasonCode") or "").strip()
+                if auth or code:
+                    detail = auth + (f" ({code})" if code else "")
+                    return (
+                        f"K-Startup API error: {detail}. "
+                        "Use kisedKstartupService02 + dataset 15125364 활용신청 on DATA_GO_KR_API_KEY."
+                    )
+    if text.startswith("<") and ("returnAuthMsg" in text or "SERVICE_KEY" in text):
+        return (
+            "K-Startup service key rejected or dataset 15125364 not approved. "
+            "Check DATA_GO_KR_API_KEY on Render."
+        )
+    return None
+
+
 async def _fetch_page(
     client: httpx.AsyncClient,
     key: str,
@@ -318,30 +341,30 @@ async def _fetch_page(
     per_page: int,
     extra: dict[str, str] | None = None,
 ) -> tuple[list[dict], int]:
-    params: dict[str, str] = {
+    params: dict[str, Any] = {
         "serviceKey": key,
-        "page": str(page),
-        "perPage": str(per_page),
+        "page": page,
+        "perPage": per_page,
         "returnType": "json",
     }
     if extra:
         params.update(extra)
-    url = f"{KSTARTUP_BASE}/{ANNOUNCE_OP}?{urlencode(params, safe='%[]:')}"
-    resp = await client.get(url, timeout=TIMEOUT)
+    url = f"{KSTARTUP_BASE}/{ANNOUNCE_OP}"
+    resp = await client.get(url, params=params, timeout=TIMEOUT)
     text = resp.text.lstrip("\ufeff \t\r\n")
     if resp.status_code >= 400:
-        raise RuntimeError(f"K-Startup HTTP {resp.status_code}")
-    if text.startswith("<"):
-        if "returnAuthMsg" in text or "SERVICE_KEY" in text:
-            raise RuntimeError(
-                "K-Startup service key rejected or dataset 15125364 not approved. "
-                "Check DATA_GO_KR_API_KEY and 활용신청 on data.go.kr."
-            )
-        raise RuntimeError("K-Startup returned XML/HTML instead of JSON")
+        raise RuntimeError(f"K-Startup HTTP {resp.status_code}: {text[:240]}")
+    if text.startswith("<") and "returnAuthMsg" not in text:
+        raise RuntimeError("K-Startup returned unexpected XML/HTML")
     try:
-        payload = json.loads(text)
+        payload = json.loads(text) if not text.startswith("<") else None
     except json.JSONDecodeError as exc:
         raise RuntimeError("K-Startup non-JSON response") from exc
+    err = _api_error_message(payload, text)
+    if err:
+        raise RuntimeError(err)
+    if payload is None:
+        raise RuntimeError("K-Startup XML error envelope")
     raw = _raw_container(payload)
     if raw is None:
         raise RuntimeError("Unrecognized K-Startup API envelope")
