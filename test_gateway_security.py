@@ -6,6 +6,8 @@ import unittest
 import xml.etree.ElementTree as ET
 
 from fedex_labels import _sanitize_label_id, load_label_pdf, save_label_pdf
+from datetime import datetime, timezone
+
 from gateway_security import (
     constant_time_equals,
     extract_trusted_client_ip,
@@ -15,6 +17,7 @@ from gateway_security import (
     lookup_mcp_server_by_key_or_name,
     safe_xml_fromstring,
     sanitize_tunnel_identifier,
+    tunnel_description_api_key_matches,
     validate_google_drive_id,
     validate_outbound_webhook_url,
     verify_gateway_request_auth,
@@ -54,6 +57,27 @@ class _FakeRequest:
 
 
 class GatewaySecurityTests(unittest.TestCase):
+    def test_tunnel_description_api_key_primary_and_overlap(self):
+        desc = {"api_key": "primary-secret"}
+        self.assertTrue(tunnel_description_api_key_matches(desc, "primary-secret"))
+        self.assertFalse(tunnel_description_api_key_matches(desc, "wrong"))
+        overlap = {
+            "api_key": "new",
+            "api_key_previous": "old",
+            "api_key_previous_valid_until": "2099-01-01T00:00:00Z",
+        }
+        self.assertTrue(tunnel_description_api_key_matches(overlap, "new"))
+        self.assertTrue(tunnel_description_api_key_matches(overlap, "old"))
+        expired = {
+            "api_key": "new",
+            "api_key_previous": "old",
+            "api_key_previous_valid_until": "2000-01-01T00:00:00Z",
+        }
+        now = datetime(2024, 1, 1, tzinfo=timezone.utc)
+        self.assertFalse(
+            tunnel_description_api_key_matches(expired, "old", now=now),
+        )
+
     def test_tunnel_identifier_blocks_postgrest_injection(self):
         self.assertTrue(is_valid_tunnel_identifier("mcp-server-fxkud1"))
         self.assertTrue(is_valid_tunnel_identifier("vicky_cha4.prod"))

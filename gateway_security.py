@@ -19,6 +19,7 @@ import re
 import secrets
 import socket
 import xml.etree.ElementTree as StdET
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
 
@@ -109,6 +110,88 @@ def constant_time_equals(a: str | None, b: str | None) -> bool:
     if not a or not b or not isinstance(a, str) or not isinstance(b, str):
         return False
     return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def parse_mcp_server_description(row: dict[str, Any] | None) -> dict[str, Any]:
+    """Parse `mcp_servers.description` JSON (or return {})."""
+    if not row:
+        return {}
+    raw = row.get("description")
+    if isinstance(raw, dict):
+        return dict(raw)
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return dict(parsed) if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def tunnel_description_api_key_matches(
+    desc: dict[str, Any],
+    api_key_header: str,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Match primary or overlap `api_key_previous` from description JSON."""
+    primary = desc.get("api_key")
+    if isinstance(primary, str) and constant_time_equals(primary.strip(), api_key_header):
+        return True
+    previous = desc.get("api_key_previous")
+    if not isinstance(previous, str) or not constant_time_equals(previous.strip(), api_key_header):
+        return False
+    until_raw = desc.get("api_key_previous_valid_until")
+    if not until_raw:
+        return True
+    try:
+        moment = now or datetime.now(timezone.utc)
+        until = datetime.fromisoformat(str(until_raw).replace("Z", "+00:00"))
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        return moment <= until
+    except Exception:
+        return False
+
+
+def verify_tunnel_public_data_api_key(
+    supabase_client: Any,
+    tunnel_id: str,
+    api_key_header: str | None,
+    *,
+    service_label: str,
+) -> tuple[bool, dict[str, Any] | None]:
+    """
+  Authorize EGDesk public-data gateway routes (Bizinfo, K-Startup, …).
+  Returns (authorized, error_payload) where error_payload is
+  ``{"status_code": int, "content": dict}`` for JSONResponse.
+    """
+    if not api_key_header or not str(api_key_header).strip():
+        return False, {
+            "status_code": 401,
+            "content": {
+                "error": "Unauthorized",
+                "message": (
+                    f"Missing X-Api-Key. EGDesk tunnel API key is required for {service_label}."
+                ),
+            },
+        }
+    header = str(api_key_header).strip()
+    try:
+        rows = lookup_mcp_server_by_key_or_name(supabase_client, tunnel_id, "description")
+        desc = parse_mcp_server_description(rows[0] if rows else None)
+        if tunnel_description_api_key_matches(desc, header):
+            return True, None
+        return False, {
+            "status_code": 401,
+            "content": {"error": "Unauthorized", "message": "Invalid API key"},
+        }
+    except Exception as exc:
+        print(f"⚠️ {service_label} API key check failed: {exc}")
+        return False, {
+            "status_code": 500,
+            "content": {"error": "Authentication check failed"},
+        }
 
 
 def egdesk_api_key_is_registered(api_key: str | None, supabase_client: Any = None) -> bool:

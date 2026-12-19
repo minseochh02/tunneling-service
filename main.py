@@ -50,6 +50,7 @@ from gateway_security import (
     lookup_mcp_server_by_key_or_name,
     sanitize_tunnel_identifier,
     verify_tunnel_connect_challenge_response,
+    verify_tunnel_public_data_api_key,
 )
 from stream_request import is_stream_request, legacy_path_is_sse
 from tunnel_bandwidth import (
@@ -4055,32 +4056,11 @@ async def _handle_tunnel_request(
     # EGDesk apps still send X-Api-Key for the tunnel. Keys never on desktop.
     # ============================================
     if path == "bizinfo/tools" or path.startswith("bizinfo/tools/"):
-        api_key_header = request.headers.get("X-Api-Key")
-        if not api_key_header:
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "error": "Unauthorized",
-                    "message": "Missing X-Api-Key. EGDesk tunnel API key is required for Bizinfo.",
-                },
-            )
-        try:
-            rows = lookup_mcp_server_by_key_or_name(supabase, tunnel_id, "description")
-            stored_key = None
-            if rows:
-                try:
-                    desc_json = json.loads(rows[0].get("description") or "{}")
-                    stored_key = desc_json.get("api_key")
-                except Exception:
-                    stored_key = None
-            if not constant_time_equals(stored_key, api_key_header):
-                return JSONResponse(
-                    status_code=401,
-                    content={"error": "Unauthorized", "message": "Invalid API key"},
-                )
-        except Exception as e:
-            print(f"⚠️ Bizinfo API key check failed: {e}")
-            return JSONResponse(status_code=500, content={"error": "Authentication check failed"})
+        authorized, auth_err = verify_tunnel_public_data_api_key(
+            supabase, tunnel_id, request.headers.get("X-Api-Key"), service_label="Bizinfo"
+        )
+        if not authorized:
+            return JSONResponse(status_code=auth_err["status_code"], content=auth_err["content"])
 
         body = None
         if request.method == "POST":
@@ -4097,32 +4077,11 @@ async def _handle_tunnel_request(
     # DATA_GO_KR_API_KEY lives on Render only.
     # ============================================
     if path == "bizverify/tools" or path.startswith("bizverify/tools/"):
-        api_key_header = request.headers.get("X-Api-Key")
-        if not api_key_header:
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "error": "Unauthorized",
-                    "message": "Missing X-Api-Key. EGDesk tunnel API key is required for Bizverify.",
-                },
-            )
-        try:
-            rows = lookup_mcp_server_by_key_or_name(supabase, tunnel_id, "description")
-            stored_key = None
-            if rows:
-                try:
-                    desc_json = json.loads(rows[0].get("description") or "{}")
-                    stored_key = desc_json.get("api_key")
-                except Exception:
-                    stored_key = None
-            if not constant_time_equals(stored_key, api_key_header):
-                return JSONResponse(
-                    status_code=401,
-                    content={"error": "Unauthorized", "message": "Invalid API key"},
-                )
-        except Exception as e:
-            print(f"⚠️ Bizverify API key check failed: {e}")
-            return JSONResponse(status_code=500, content={"error": "Authentication check failed"})
+        authorized, auth_err = verify_tunnel_public_data_api_key(
+            supabase, tunnel_id, request.headers.get("X-Api-Key"), service_label="Bizverify"
+        )
+        if not authorized:
+            return JSONResponse(status_code=auth_err["status_code"], content=auth_err["content"])
 
         body = None
         if request.method == "POST":
@@ -4139,32 +4098,11 @@ async def _handle_tunnel_request(
     # DATA_GO_KR_API_KEY lives on Render only. Dataset 3046071.
     # ============================================
     if path == "nps/tools" or path.startswith("nps/tools/"):
-        api_key_header = request.headers.get("X-Api-Key")
-        if not api_key_header:
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "error": "Unauthorized",
-                    "message": "Missing X-Api-Key. EGDesk tunnel API key is required for NPS.",
-                },
-            )
-        try:
-            rows = lookup_mcp_server_by_key_or_name(supabase, tunnel_id, "description")
-            stored_key = None
-            if rows:
-                try:
-                    desc_json = json.loads(rows[0].get("description") or "{}")
-                    stored_key = desc_json.get("api_key")
-                except Exception:
-                    stored_key = None
-            if not constant_time_equals(stored_key, api_key_header):
-                return JSONResponse(
-                    status_code=401,
-                    content={"error": "Unauthorized", "message": "Invalid API key"},
-                )
-        except Exception as e:
-            print(f"⚠️ NPS API key check failed: {e}")
-            return JSONResponse(status_code=500, content={"error": "Authentication check failed"})
+        authorized, auth_err = verify_tunnel_public_data_api_key(
+            supabase, tunnel_id, request.headers.get("X-Api-Key"), service_label="NPS"
+        )
+        if not authorized:
+            return JSONResponse(status_code=auth_err["status_code"], content=auth_err["content"])
 
         body = None
         if request.method == "POST":
@@ -4181,32 +4119,11 @@ async def _handle_tunnel_request(
     # DATA_GO_KR_API_KEY lives on Render only. Dataset 15129427.
     # ============================================
     if path == "koneps/tools" or path.startswith("koneps/tools/"):
-        api_key_header = request.headers.get("X-Api-Key")
-        if not api_key_header:
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "error": "Unauthorized",
-                    "message": "Missing X-Api-Key. EGDesk tunnel API key is required for KONEPS.",
-                },
-            )
-        try:
-            rows = lookup_mcp_server_by_key_or_name(supabase, tunnel_id, "description")
-            stored_key = None
-            if rows:
-                try:
-                    desc_json = json.loads(rows[0].get("description") or "{}")
-                    stored_key = desc_json.get("api_key")
-                except Exception:
-                    stored_key = None
-            if not constant_time_equals(stored_key, api_key_header):
-                return JSONResponse(
-                    status_code=401,
-                    content={"error": "Unauthorized", "message": "Invalid API key"},
-                )
-        except Exception as e:
-            print(f"⚠️ KONEPS API key check failed: {e}")
-            return JSONResponse(status_code=500, content={"error": "Authentication check failed"})
+        authorized, auth_err = verify_tunnel_public_data_api_key(
+            supabase, tunnel_id, request.headers.get("X-Api-Key"), service_label="KONEPS"
+        )
+        if not authorized:
+            return JSONResponse(status_code=auth_err["status_code"], content=auth_err["content"])
 
         body = None
         if request.method == "POST":
@@ -4223,32 +4140,11 @@ async def _handle_tunnel_request(
     # DATA_GO_KR_API_KEY lives on Render only. Dataset 15129394.
     # ============================================
     if path == "bidnotice/tools" or path.startswith("bidnotice/tools/"):
-        api_key_header = request.headers.get("X-Api-Key")
-        if not api_key_header:
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "error": "Unauthorized",
-                    "message": "Missing X-Api-Key. EGDesk tunnel API key is required for BidNotice.",
-                },
-            )
-        try:
-            rows = lookup_mcp_server_by_key_or_name(supabase, tunnel_id, "description")
-            stored_key = None
-            if rows:
-                try:
-                    desc_json = json.loads(rows[0].get("description") or "{}")
-                    stored_key = desc_json.get("api_key")
-                except Exception:
-                    stored_key = None
-            if not constant_time_equals(stored_key, api_key_header):
-                return JSONResponse(
-                    status_code=401,
-                    content={"error": "Unauthorized", "message": "Invalid API key"},
-                )
-        except Exception as e:
-            print(f"⚠️ BidNotice API key check failed: {e}")
-            return JSONResponse(status_code=500, content={"error": "Authentication check failed"})
+        authorized, auth_err = verify_tunnel_public_data_api_key(
+            supabase, tunnel_id, request.headers.get("X-Api-Key"), service_label="BidNotice"
+        )
+        if not authorized:
+            return JSONResponse(status_code=auth_err["status_code"], content=auth_err["content"])
 
         body = None
         if request.method == "POST":
@@ -4264,32 +4160,11 @@ async def _handle_tunnel_request(
     # K-Startup (창업진흥원 지원사업 공고) — handled on this gateway. Dataset 15125364.
     # ============================================
     if path == "kstartup/tools" or path.startswith("kstartup/tools/"):
-        api_key_header = request.headers.get("X-Api-Key")
-        if not api_key_header:
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "error": "Unauthorized",
-                    "message": "Missing X-Api-Key. EGDesk tunnel API key is required for K-Startup.",
-                },
-            )
-        try:
-            rows = lookup_mcp_server_by_key_or_name(supabase, tunnel_id, "description")
-            stored_key = None
-            if rows:
-                try:
-                    desc_json = json.loads(rows[0].get("description") or "{}")
-                    stored_key = desc_json.get("api_key")
-                except Exception:
-                    stored_key = None
-            if not constant_time_equals(stored_key, api_key_header):
-                return JSONResponse(
-                    status_code=401,
-                    content={"error": "Unauthorized", "message": "Invalid API key"},
-                )
-        except Exception as e:
-            print(f"⚠️ K-Startup API key check failed: {e}")
-            return JSONResponse(status_code=500, content={"error": "Authentication check failed"})
+        authorized, auth_err = verify_tunnel_public_data_api_key(
+            supabase, tunnel_id, request.headers.get("X-Api-Key"), service_label="K-Startup"
+        )
+        if not authorized:
+            return JSONResponse(status_code=auth_err["status_code"], content=auth_err["content"])
 
         body = None
         if request.method == "POST":
@@ -4305,32 +4180,11 @@ async def _handle_tunnel_request(
     # SMPP (기술개발제품 인증현황) — handled on this gateway. Dataset 3033913.
     # ============================================
     if path == "smpp/tools" or path.startswith("smpp/tools/"):
-        api_key_header = request.headers.get("X-Api-Key")
-        if not api_key_header:
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "error": "Unauthorized",
-                    "message": "Missing X-Api-Key. EGDesk tunnel API key is required for SMPP.",
-                },
-            )
-        try:
-            rows = lookup_mcp_server_by_key_or_name(supabase, tunnel_id, "description")
-            stored_key = None
-            if rows:
-                try:
-                    desc_json = json.loads(rows[0].get("description") or "{}")
-                    stored_key = desc_json.get("api_key")
-                except Exception:
-                    stored_key = None
-            if not constant_time_equals(stored_key, api_key_header):
-                return JSONResponse(
-                    status_code=401,
-                    content={"error": "Unauthorized", "message": "Invalid API key"},
-                )
-        except Exception as e:
-            print(f"⚠️ SMPP API key check failed: {e}")
-            return JSONResponse(status_code=500, content={"error": "Authentication check failed"})
+        authorized, auth_err = verify_tunnel_public_data_api_key(
+            supabase, tunnel_id, request.headers.get("X-Api-Key"), service_label="SMPP"
+        )
+        if not authorized:
+            return JSONResponse(status_code=auth_err["status_code"], content=auth_err["content"])
 
         body = None
         if request.method == "POST":
