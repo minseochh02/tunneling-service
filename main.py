@@ -29,6 +29,7 @@ from nps_router import nps_router, handle_nps_http
 from koneps_router import koneps_router, handle_koneps_http
 from bidnotice_router import bidnotice_router, handle_bidnotice_http
 from smpp_router import smpp_router, handle_smpp_http
+from kstartup_router import kstartup_router, handle_kstartup_http
 from unipass_router import unipass_router
 from fedex_router import fedex_router
 from fedex_ship_router import fedex_ship_router
@@ -176,6 +177,7 @@ app.include_router(nps_router)
 app.include_router(koneps_router)
 app.include_router(bidnotice_router)
 app.include_router(smpp_router)
+app.include_router(kstartup_router)
 app.include_router(unipass_router)
 app.include_router(fedex_router)
 app.include_router(fedex_ship_router)
@@ -1605,6 +1607,11 @@ async def root(request: Request):
             "tools": "/bidnotice/tools",
             "call": "/bidnotice/tools/call",
             "tunnel": "/t/{tunnelId}/bidnotice/tools/call",
+        },
+        "kstartup": {
+            "tools": "/kstartup/tools",
+            "call": "/kstartup/tools/call",
+            "tunnel": "/t/{tunnelId}/kstartup/tools/call",
         },
         "smpp": {
             "tools": "/smpp/tools",
@@ -4254,6 +4261,47 @@ async def _handle_tunnel_request(
         return await handle_bidnotice_http(request.method, path[len("bidnotice/"):], body)
 
     # ============================================
+    # K-Startup (창업진흥원 지원사업 공고) — handled on this gateway. Dataset 15125364.
+    # ============================================
+    if path == "kstartup/tools" or path.startswith("kstartup/tools/"):
+        api_key_header = request.headers.get("X-Api-Key")
+        if not api_key_header:
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "error": "Unauthorized",
+                    "message": "Missing X-Api-Key. EGDesk tunnel API key is required for K-Startup.",
+                },
+            )
+        try:
+            rows = lookup_mcp_server_by_key_or_name(supabase, tunnel_id, "description")
+            stored_key = None
+            if rows:
+                try:
+                    desc_json = json.loads(rows[0].get("description") or "{}")
+                    stored_key = desc_json.get("api_key")
+                except Exception:
+                    stored_key = None
+            if not constant_time_equals(stored_key, api_key_header):
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": "Unauthorized", "message": "Invalid API key"},
+                )
+        except Exception as e:
+            print(f"⚠️ K-Startup API key check failed: {e}")
+            return JSONResponse(status_code=500, content={"error": "Authentication check failed"})
+
+        body = None
+        if request.method == "POST":
+            try:
+                raw = await request.body()
+                body = json.loads(raw.decode() or "{}") if raw else {}
+            except Exception:
+                body = {}
+        print(f"🚀 K-Startup gateway: {request.method} /{path} for tunnel {tunnel_id}")
+        return await handle_kstartup_http(request.method, path[len("kstartup/"):], body)
+
+    # ============================================
     # SMPP (기술개발제품 인증현황) — handled on this gateway. Dataset 3033913.
     # ============================================
     if path == "smpp/tools" or path.startswith("smpp/tools/"):
@@ -4326,6 +4374,8 @@ async def _handle_tunnel_request(
         "koneps/tools/call",
         "bidnotice/tools",
         "bidnotice/tools/call",
+        "kstartup/tools",
+        "kstartup/tools/call",
         "smpp/tools",
         "smpp/tools/call",
     }
