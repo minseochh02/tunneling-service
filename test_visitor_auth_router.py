@@ -79,6 +79,14 @@ class VisitorAuthRouterTests(unittest.TestCase):
         self.assertIn("https://www.googleapis.com/auth/userinfo.email", scopes)
         self.assertEqual(resolve_visitor_google_scopes("workspace"), scopes)
 
+    def test_start_url_does_not_inherit_granted_scopes(self):
+        import inspect
+        from visitor_auth_router import VisitorAuthService
+
+        source = inspect.getsource(VisitorAuthService.start_google_login)
+        self.assertIn("include_granted_scopes", source)
+        self.assertIn("false", source)
+
 
 if __name__ == "__main__":
     unittest.main()

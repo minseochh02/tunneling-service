@@ -431,6 +431,7 @@ class VisitorAuthService:
             f"scopes={quote(' '.join(resolved_scopes))}",
             f"access_type={quote('offline')}",
             f"prompt={quote('consent' if force_consent else 'select_account')}",
+            f"include_granted_scopes={quote('false')}",
         ]
         auth_url = f"{self.supabase_url}/auth/v1/authorize?{'&'.join(query_parts)}"
 
