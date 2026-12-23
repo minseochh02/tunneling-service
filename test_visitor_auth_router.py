@@ -61,15 +61,23 @@ class VisitorAuthRouterTests(unittest.TestCase):
             "pending-1",
         )
 
-    def test_scopes_default_workspace(self):
+    def test_scopes_default_identity(self):
         scopes = resolve_visitor_google_scopes(None)
-        self.assertIn("https://www.googleapis.com/auth/spreadsheets", scopes)
-        self.assertIn("openid", scopes)
+        self.assertEqual(
+            scopes,
+            [
+                "https://www.googleapis.com/auth/userinfo.email",
+                "https://www.googleapis.com/auth/userinfo.profile",
+                "openid",
+            ],
+        )
+        self.assertNotIn("https://www.googleapis.com/auth/spreadsheets", scopes)
 
-    def test_scopes_custom(self):
+    def test_scopes_ignore_workspace_and_custom(self):
         scopes = resolve_visitor_google_scopes(["https://www.googleapis.com/auth/drive.readonly"])
-        self.assertIn("https://www.googleapis.com/auth/drive.readonly", scopes)
+        self.assertNotIn("https://www.googleapis.com/auth/drive.readonly", scopes)
         self.assertIn("https://www.googleapis.com/auth/userinfo.email", scopes)
+        self.assertEqual(resolve_visitor_google_scopes("workspace"), scopes)
 
 
 if __name__ == "__main__":

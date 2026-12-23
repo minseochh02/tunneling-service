@@ -49,13 +49,10 @@ VISITOR_IDENTITY_SCOPES = [
     "openid",
 ]
 
-VISITOR_WORKSPACE_SCOPES = [
-    *VISITOR_IDENTITY_SCOPES,
-    "https://www.googleapis.com/auth/drive.file",
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/documents",
-    "https://www.googleapis.com/auth/presentations",
-]
+PLATFORM_VISITOR_WORKSPACE_DISABLED = (
+    "Platform Google login is identity-only. Website visitors cannot use Drive, "
+    "Sheets, Docs, Slides, Gmail, or Apps Script on EGDesk’s Google app."
+)
 
 CALLBACK_HTML = """<!DOCTYPE html>
 <html>
@@ -262,29 +259,9 @@ def assert_visitor_audience(audience: str, request_origin: str | None) -> None:
 
 
 def resolve_visitor_google_scopes(raw: Any = None) -> list[str]:
-    if raw in (None, "", []):
-        requested = list(VISITOR_WORKSPACE_SCOPES)
-    elif raw == "basic":
-        requested = list(VISITOR_IDENTITY_SCOPES)
-    elif raw == "workspace":
-        requested = list(VISITOR_WORKSPACE_SCOPES)
-    elif isinstance(raw, list):
-        requested = [str(item) for item in raw if item]
-    elif isinstance(raw, str):
-        requested = [part for part in re.split(r"[\s,]+", raw) if part]
-    else:
-        requested = list(VISITOR_WORKSPACE_SCOPES)
-
-    seen: set[str] = set()
-    result: list[str] = []
-    for scope in [*VISITOR_IDENTITY_SCOPES, *requested]:
-        if not scope or scope in seen:
-            continue
-        if scope != "openid" and not scope.startswith("https://"):
-            continue
-        seen.add(scope)
-        result.append(scope)
-    return result
+    """Platform gateway login is identity-only, regardless of requested scopes."""
+    del raw
+    return list(VISITOR_IDENTITY_SCOPES)
 
 
 def _supabase_anon_key() -> str:
@@ -666,6 +643,7 @@ class VisitorAuthService:
         if not session:
             raise ValueError("Visitor is not signed in. Call startVisitorGoogleLogin() first.")
         assert_visitor_audience(session["audience"], request_origin)
+        raise ValueError(PLATFORM_VISITOR_WORKSPACE_DISABLED)
         access_token = await self._google_access_token(session)
         params = {
             "pageSize": str(min(page_size, 100)),
@@ -696,6 +674,7 @@ class VisitorAuthService:
         if not session:
             raise ValueError("Visitor is not signed in. Call startVisitorGoogleLogin() first.")
         assert_visitor_audience(session["audience"], request_origin)
+        raise ValueError(PLATFORM_VISITOR_WORKSPACE_DISABLED)
         access_token = await self._google_access_token(session)
         url = (
             f"https://sheets.googleapis.com/v4/spreadsheets/{quote(spreadsheet_id, safe='')}/values/"
