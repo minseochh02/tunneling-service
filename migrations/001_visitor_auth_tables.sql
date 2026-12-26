@@ -1,5 +1,7 @@
 -- Visitor Google OAuth state for the tunnel gateway (Render).
 -- Run once in the EGDesk Supabase project. Service role access only.
+-- After creating the tables, apply 002_lock_visitor_auth_tables.sql
+-- (RLS on; REVOKE ALL from anon/authenticated).
 
 CREATE TABLE IF NOT EXISTS visitor_auth_pending (
   id TEXT PRIMARY KEY,
