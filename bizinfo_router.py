@@ -133,10 +133,13 @@ def parse_period(raw: str | None) -> dict:
     period = (raw or "").strip()
     if not period:
         return {"period": "", "openFrom": None, "openUntil": None, "isOpen": None}
-    match = re.search(r"(\d{8})\s*[~\-–]\s*(\d{8})", period)
+    # Bizinfo sends YYYYMMDD or YYYY-MM-DD dates.
+    day = r"(\d{4})[-./]?(\d{2})[-./]?(\d{2})"
+    match = re.search(day + r"\s*[~\-–]\s*" + day, period)
     if not match:
         return {"period": period, "openFrom": None, "openUntil": None, "isOpen": None}
-    open_from, open_until = match.group(1), match.group(2)
+    parts = match.groups()
+    open_from, open_until = "".join(parts[:3]), "".join(parts[3:])
     today = date.today().strftime("%Y%m%d")
     return {
         "period": period,

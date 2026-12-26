@@ -416,6 +416,21 @@ def parse_page(data: dict[str, Any], category: str) -> dict[str, Any]:
     envelope = data.get("response") if isinstance(data.get("response"), dict) else data
     header = envelope.get("header") or {}
     body = envelope.get("body") or {}
+    if not header and not body:
+        # Errors arrive under another key, e.g. {"nkoneps.com.response.ResponseError": {"header": ...}}.
+        wrapped = next(
+            (v for v in envelope.values() if isinstance(v, dict) and isinstance(v.get("header"), dict)),
+            None,
+        )
+        if wrapped is None:
+            raise RuntimeError(
+                f"나라장터 입찰공고 API 응답 형식을 알 수 없습니다 (keys: {', '.join(map(str, envelope))[:200]})"
+            )
+        header = wrapped["header"]
+        if str(header.get("resultCode") or "") == "03":  # no data
+            header = {}
+        elif not header.get("resultCode"):
+            raise RuntimeError(bidnotice_fault_message("", str(header.get("resultMsg") or "")))
     result_code = str(header.get("resultCode") or "")
     result_msg = str(header.get("resultMsg") or "")
     if result_code and result_code not in {"00", "0"}:
