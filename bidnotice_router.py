@@ -9,6 +9,7 @@ Spec: 조달청_OpenAPI참고자료_나라장터_입찰공고정보서비스_1.2
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -21,12 +22,12 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from g2b_windows import api_slots, fetch_newest, reply_header
 from gateway_security import egdesk_api_key_is_registered, safe_xml_fromstring
 
 BIDNOTICE_BASE = "https://apis.data.go.kr/1230000/ad/BidPublicInfoService"
 BIDNOTICE_APPLY_URL = "https://www.data.go.kr/data/15129394/openapi.do"
 MAX_ROWS = 100
-MAX_LOOKUP_PAGES = 5
 MAX_RANGE_DAYS = 31
 
 CATEGORIES = {
@@ -417,20 +418,7 @@ def parse_page(data: dict[str, Any], category: str) -> dict[str, Any]:
     header = envelope.get("header") or {}
     body = envelope.get("body") or {}
     if not header and not body:
-        # Errors arrive under another key, e.g. {"nkoneps.com.response.ResponseError": {"header": ...}}.
-        wrapped = next(
-            (v for v in envelope.values() if isinstance(v, dict) and isinstance(v.get("header"), dict)),
-            None,
-        )
-        if wrapped is None:
-            raise RuntimeError(
-                f"나라장터 입찰공고 API 응답 형식을 알 수 없습니다 (keys: {', '.join(map(str, envelope))[:200]})"
-            )
-        header = wrapped["header"]
-        if str(header.get("resultCode") or "") == "03":  # no data
-            header = {}
-        elif not header.get("resultCode"):
-            raise RuntimeError(bidnotice_fault_message("", str(header.get("resultMsg") or "")))
+        header = reply_header(envelope)
     result_code = str(header.get("resultCode") or "")
     result_msg = str(header.get("resultMsg") or "")
     if result_code and result_code not in {"00", "0"}:
@@ -461,7 +449,7 @@ async def bidnotice_get(op: str, extra: dict[str, Any], category: str) -> dict[s
         if value not in (None, ""):
             params[name] = value
     url = f"{BIDNOTICE_BASE}/{op}"
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with api_slots, httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.get(url, params=params)
     text = resp.text
     if resp.status_code >= 400:
@@ -519,13 +507,15 @@ async def search_notices(args: dict[str, Any]) -> dict[str, Any]:
     if args.get("noticeNo") or args.get("bidNtceNo"):
         return await get_notice(args)
     category = resolve_category(args.get("category"), "goods")
-    start, end = ensure_range(args.get("startDate") or args.get("inqryBgnDt"), args.get("endDate") or args.get("inqryEndDt"))
+    raw_start = args.get("startDate") or args.get("inqryBgnDt")
+    raw_end = args.get("endDate") or args.get("inqryEndDt")
+    start, end = ensure_range(raw_start, raw_end)
+    if raw_start and raw_end and parse_ymd(str(raw_start)) == end != start:
+        raw_start, raw_end = raw_end, raw_start
     extra: dict[str, Any] = {
-        "pageNo": clamp_page(args.get("page") or args.get("pageNo"), 1),
-        "numOfRows": clamp_rows(args.get("display") or args.get("numOfRows"), 10),
         "inqryDiv": str(args.get("dateField") or args.get("inqryDiv") or "1").strip() or "1",
-        "inqryBgnDt": to_dt_start(args.get("startDate") or args.get("inqryBgnDt"), start),
-        "inqryEndDt": to_dt_end(args.get("endDate") or args.get("inqryEndDt"), end),
+        "inqryBgnDt": to_dt_start(raw_start, start),
+        "inqryEndDt": to_dt_end(raw_end, end),
     }
     if args.get("title") or args.get("bidNtceNm"):
         extra["bidNtceNm"] = str(args.get("title") or args.get("bidNtceNm")).strip()
@@ -546,11 +536,19 @@ async def search_notices(args: dict[str, Any]) -> dict[str, Any]:
         extra["indstrytyNm"] = str(args.get("industryName") or args.get("indstrytyNm")).strip()
     if truthy(args.get("openOnly")):
         extra["bidClseExcpYn"] = "Y"
-    page = await bidnotice_get(CATEGORIES[category]["pps"], extra, category)
+    page_no = clamp_page(args.get("page") or args.get("pageNo"), 1)
+    rows = clamp_rows(args.get("display") or args.get("numOfRows"), 10)
+    total, items = await fetch_newest(
+        lambda params: bidnotice_get(CATEGORIES[category]["pps"], params, category),
+        extra,
+        ("inqryBgnDt", "inqryEndDt"),
+        skip=(page_no - 1) * rows,
+        count=rows,
+        page_size=rows,
+    )
     if truthy(args.get("openOnly")):
-        page["items"] = [row for row in page["items"] if row.get("isOpen") is not False]
-    page["query"] = {k: extra[k] for k in extra if k not in {"pageNo", "numOfRows"}}
-    return page
+        items = [row for row in items if row.get("isOpen") is not False]
+    return {"page": page_no, "display": rows, "totalCount": total, "items": items, "query": extra}
 
 
 async def lookup_notices(args: dict[str, Any]) -> dict[str, Any]:
@@ -572,12 +570,10 @@ async def lookup_notices(args: dict[str, Any]) -> dict[str, Any]:
     raw_cat = str(args.get("category") or "all").strip().lower()
     cats = list(CATEGORIES) if raw_cat in {"", "all"} else [resolve_category(raw_cat)]
     inst_div = str(args.get("institutionDiv") or "2").strip() or "2"
-    matched: list[dict[str, Any]] = []
-    scanned = 0
-    for category in cats:
-        page_no = 1
-        while page_no <= MAX_LOOKUP_PAGES:
-            page = await search_notices(
+    rows = clamp_rows(args.get("display"), 100)
+    pages = await asyncio.gather(
+        *(
+            search_notices(
                 {
                     "category": category,
                     "startDate": ymd(start),
@@ -586,20 +582,18 @@ async def lookup_notices(args: dict[str, Any]) -> dict[str, Any]:
                     "institutionName": inst,
                     "institutionDiv": inst_div,
                     "openOnly": args.get("openOnly"),
-                    "page": page_no,
-                    "display": clamp_rows(args.get("display"), 100),
+                    "display": rows,
                 }
             )
-            scanned += len(page["items"])
-            matched.extend(page["items"])
-            total = page.get("totalCount") or 0
-            if page_no * (page.get("display") or 100) >= total:
-                break
-            page_no += 1
+            for category in cats
+        )
+    )
+    found = [row for page in pages for row in page["items"]]
+    matched = sorted(found, key=lambda row: row["noticeDate"], reverse=True)[:rows]
     return {
         "found": bool(matched),
         "matchCount": len(matched),
-        "scannedCount": scanned,
+        "scannedCount": len(found),
         "startDate": ymd(start),
         "endDate": ymd(end),
         "categories": cats,

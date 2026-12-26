@@ -9,6 +9,7 @@ Spec: 조달청_OpenAPI참고자료_나라장터_계약정보서비스_1.0
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -21,12 +22,14 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from g2b_windows import api_slots, fetch_newest, reply_header
 from gateway_security import egdesk_api_key_is_registered, safe_xml_fromstring
 
 KONEPS_BASE = "https://apis.data.go.kr/1230000/ao/CntrctInfoService"
 KONEPS_APPLY_URL = "https://www.data.go.kr/data/15129427/openapi.do"
 MAX_ROWS = 100
-MAX_LOOKUP_PAGES = 5
+# koneps_lookup cannot filter by vendor, so it reads this many of the newest contracts per category.
+MAX_LOOKUP_ROWS = 500
 MAX_RANGE_DAYS = 31
 
 CATEGORIES = {
@@ -406,6 +409,8 @@ def parse_page(data: dict[str, Any], category: str) -> dict[str, Any]:
     envelope = data.get("response") if isinstance(data.get("response"), dict) else data
     header = envelope.get("header") or {}
     body = envelope.get("body") or {}
+    if not header and not body:
+        header = reply_header(envelope)
     result_code = str(header.get("resultCode") or "")
     result_msg = str(header.get("resultMsg") or "")
     if result_code and result_code not in {"00", "0"}:
@@ -436,7 +441,7 @@ async def koneps_get(op: str, extra: dict[str, Any], category: str) -> dict[str,
         if value not in (None, ""):
             params[name] = value
     url = f"{KONEPS_BASE}/{op}"
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with api_slots, httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.get(url, params=params)
     text = resp.text
     if resp.status_code >= 400:
@@ -459,10 +464,9 @@ def resolve_category(raw: Any, default: str = "goods") -> str:
 
 async def search_contracts(args: dict[str, Any]) -> dict[str, Any]:
     category = resolve_category(args.get("category"), "goods")
-    extra: dict[str, Any] = {
-        "pageNo": clamp_page(args.get("page") or args.get("pageNo"), 1),
-        "numOfRows": clamp_rows(args.get("display") or args.get("numOfRows"), 10),
-    }
+    page_no = clamp_page(args.get("page") or args.get("pageNo"), 1)
+    rows = clamp_rows(args.get("display") or args.get("numOfRows"), 10)
+    extra: dict[str, Any] = {}
     if args.get("noticeNo") or args.get("ntceNo"):
         extra["inqryDiv"] = "4"
         extra["ntceNo"] = str(args.get("noticeNo") or args.get("ntceNo")).strip()
@@ -485,9 +489,19 @@ async def search_contracts(args: dict[str, Any]) -> dict[str, Any]:
         extra["prdctClsfcNoNm"] = str(args.get("productName") or args.get("prdctClsfcNoNm")).strip()
     if args.get("method") or args.get("cntrctMthdCd"):
         extra["cntrctMthdCd"] = str(args.get("method") or args.get("cntrctMthdCd")).strip()
-    page = await koneps_get(CATEGORIES[category]["pps"], extra, category)
-    page["query"] = {k: extra[k] for k in extra if k not in {"pageNo", "numOfRows"}}
-    return page
+    op = CATEGORIES[category]["pps"]
+    if extra["inqryDiv"] != "1":
+        page = await koneps_get(op, {**extra, "pageNo": page_no, "numOfRows": rows}, category)
+        return {**page, "query": extra}
+    total, items = await fetch_newest(
+        lambda params: koneps_get(op, params, category),
+        extra,
+        ("inqryBgnDate", "inqryEndDate"),
+        skip=(page_no - 1) * rows,
+        count=rows,
+        page_size=rows,
+    )
+    return {"page": page_no, "display": rows, "totalCount": total, "items": items, "query": extra}
 
 
 async def get_contract(args: dict[str, Any]) -> dict[str, Any]:
@@ -536,42 +550,46 @@ async def lookup_vendor(args: dict[str, Any]) -> dict[str, Any]:
     start, end = ensure_range(args.get("startDate"), args.get("endDate"))
     raw_cat = str(args.get("category") or "all").strip().lower()
     cats = list(CATEGORIES) if raw_cat in {"", "all"} else [resolve_category(raw_cat)]
+    period = {"inqryDiv": "1", "inqryBgnDate": ymd(start), "inqryEndDate": ymd(end)}
+
+    async def newest(category: str) -> tuple[int, list[dict[str, Any]]]:
+        op = CATEGORIES[category]["pps"]
+        return await fetch_newest(
+            lambda params: koneps_get(op, params, category),
+            period,
+            ("inqryBgnDate", "inqryEndDate"),
+            skip=0,
+            count=MAX_LOOKUP_ROWS,
+            page_size=MAX_ROWS,
+        )
+
+    results = await asyncio.gather(*(newest(category) for category in cats))
+    in_period = sum(total for total, _ in results)
+    contracts = [row for _, items in results for row in items]
+    scanned = len(contracts)
     matched: list[dict[str, Any]] = []
-    scanned = 0
-    for category in cats:
-        page_no = 1
-        while page_no <= MAX_LOOKUP_PAGES:
-            page = await search_contracts(
-                {
-                    "category": category,
-                    "startDate": ymd(start),
-                    "endDate": ymd(end),
-                    "page": page_no,
-                    "display": clamp_rows(args.get("display"), 100),
-                }
-            )
-            scanned += len(page["items"])
-            for item in page["items"]:
-                hits = corp_matches(item.get("corps") or [], name, bn)
-                if hits:
-                    row = dict(item)
-                    row["matchedCorps"] = hits
-                    matched.append(row)
-            total = page.get("totalCount") or 0
-            if page_no * (page.get("display") or 100) >= total:
-                break
-            page_no += 1
+    for item in sorted(contracts, key=lambda row: row["signedDate"], reverse=True):
+        hits = corp_matches(item.get("corps") or [], name, bn)
+        if hits:
+            matched.append({**item, "matchedCorps": hits})
+    hint = None
+    if scanned < in_period:
+        hint = (
+            f"이 기간 계약 {in_period:,}건 중 최근 {scanned:,}건만 확인했습니다. "
+            "나라장터 API는 업체명 검색을 지원하지 않아, 결과가 없어도 계약이 없다는 뜻은 아닙니다."
+        )
+    elif not matched:
+        hint = "No awarded contract in this window matched that vendor. Widen dates (max 31 days per call) or check 지사/상호."
     return {
         "found": bool(matched),
         "matchCount": len(matched),
         "scannedCount": scanned,
+        "contractsInPeriod": in_period,
         "startDate": ymd(start),
         "endDate": ymd(end),
         "categories": cats,
-        "items": matched,
-        "hint": None
-        if matched
-        else "No awarded contract in this window matched that vendor. Widen dates (max 31 days per call) or check 지사/상호.",
+        "items": matched[: clamp_rows(args.get("display"), 100)],
+        "hint": hint,
     }
 
 
