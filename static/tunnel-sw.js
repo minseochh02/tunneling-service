@@ -13,12 +13,16 @@ var swDefaultProject = '';
 var bridgeClientId = '';
 /** Shell-reported DC state (hint only; bridge still attempted when client exists). */
 var bridgeDcOpen = false;
+/** Shell is rebuilding signaling / WebRTC; hold fetches instead of failing immediately. */
+var bridgeReconnecting = false;
 
 /** Max wait for shell → DC reply before failing the fetch (not Render proxy). */
 var BRIDGE_REPLY_MS = 12000;
 var BRIDGE_REPLY_POST_MS = 120000;
 /** Boot grace: WebRTC shell may still be registering bridge-host after SW activate. */
 var BRIDGE_HOST_GRACE_MS = 5000;
+/** Wait for the shell to restore the data channel after a drop. */
+var BRIDGE_RECONNECT_WAIT_MS = 20000;
 
 /** Content-hashed immutable Next prod static chunks — safe to cache across reloads. */
 var NEXT_STATIC_CACHE = 'egdesk-tunnel-next-static-v2';
@@ -75,6 +79,7 @@ self.addEventListener('activate', function (event) {
         syncPrefixFromScope();
         bridgeClientId = '';
         bridgeDcOpen = false;
+        bridgeReconnecting = false;
         return notifyClientsSwActivated();
       }),
   );
@@ -103,6 +108,7 @@ self.addEventListener('message', function (event) {
     bridgeClientId = event.source.id;
     if (replaced) {
       bridgeDcOpen = false;
+      bridgeReconnecting = false;
     }
     syncPrefixFromScope();
     console.log('[egdesk-sw] bridge-host registered client=' + bridgeClientId);
@@ -114,10 +120,12 @@ self.addEventListener('message', function (event) {
       if (!bridgeClientId && data.open) {
         bridgeClientId = event.source.id;
         bridgeDcOpen = true;
+        bridgeReconnecting = Boolean(data.reconnecting);
         syncPrefixFromScope();
         console.log('[egdesk-sw] bridge-host self-healed from dc heartbeat client=' + bridgeClientId);
       } else if (bridgeClientId && event.source.id === bridgeClientId) {
         bridgeDcOpen = Boolean(data.open);
+        bridgeReconnecting = Boolean(data.reconnecting);
       }
     }
   }
@@ -258,7 +266,24 @@ async function pickBridgeClient() {
   console.warn('[egdesk-sw] bridge host client gone — clearing pin', bridgeClientId);
   bridgeClientId = '';
   bridgeDcOpen = false;
+  bridgeReconnecting = false;
   return null;
+}
+
+async function waitForBridgeDcOpen(timeoutMs) {
+  var step = 100;
+  var waited = 0;
+  while (waited <= timeoutMs) {
+    if (bridgeDcOpen) {
+      return true;
+    }
+    if (!bridgeClientId && waited >= BRIDGE_HOST_GRACE_MS) {
+      return false;
+    }
+    await delayMs(step);
+    waited += step;
+  }
+  return Boolean(bridgeDcOpen);
 }
 
 function delayMs(ms) {
@@ -634,6 +659,7 @@ async function handleTunnelFetch(event) {
     if (bridgeClientId && event.clientId && event.clientId === bridgeClientId) {
       bridgeClientId = '';
       bridgeDcOpen = false;
+      bridgeReconnecting = false;
     }
     return networkFetch(event.request);
   }
@@ -658,6 +684,17 @@ async function handleTunnelFetch(event) {
       'bridge_dc_open=' + bridgeDcOpen,
     );
     return noBridgeHostResponse(event.request);
+  }
+
+  if (!bridgeDcOpen) {
+    console.warn(
+      '[egdesk-sw] waiting for bridge reconnect',
+      event.request.method,
+      tunnelPath,
+      'bridge_dc_open=' + bridgeDcOpen,
+      'reconnecting=' + bridgeReconnecting,
+    );
+    await waitForBridgeDcOpen(BRIDGE_RECONNECT_WAIT_MS);
   }
 
   if (!bridgeDcOpen) {
@@ -719,6 +756,7 @@ self.addEventListener('fetch', function (event) {
     if (bridgeClientId && event.clientId && event.clientId === bridgeClientId) {
       bridgeClientId = '';
       bridgeDcOpen = false;
+      bridgeReconnecting = false;
     }
     return;
   }

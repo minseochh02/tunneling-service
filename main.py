@@ -71,6 +71,7 @@ from tunnel_webrtc_backhaul import (
 )
 from tunnel_visitor_signaling import (
     CAP_VISITOR_SIGNALING,
+    VISITOR_SIGNAL_PING_SECONDS,
     bind_visitor_websocket,
     build_bootstrap_payload,
     resolve_ice_servers_public,
@@ -78,6 +79,7 @@ from tunnel_visitor_signaling import (
     drop_visitor_websocket,
     gateway_visitor_capabilities,
     get_session_for_ws,
+    is_visitor_keepalive_message,
     relay_provider_signal_to_visitor,
     relay_visitor_signal_to_provider,
     visitor_sessions,
@@ -87,7 +89,7 @@ from tunnel_visitor_signaling import (
 load_dotenv()
 
 # Bump when changing WS close logging (grep Render logs for this string to verify deploy).
-TUNNEL_WS_LOG_BUILD = "2026-12-08-bandwidth-gzip-egb1-v1"
+TUNNEL_WS_LOG_BUILD = "2026-12-28-visitor-webrtc-reconnect-v1"
 TUNNEL_HEARTBEAT_INTERVAL_SECONDS = max(
     15.0, float(os.getenv("TUNNEL_HEARTBEAT_INTERVAL_SECONDS", "45"))
 )
@@ -3400,7 +3402,8 @@ async def tunnel_webrtc_bootstrap(tunnel_id: str, request: Request, session: str
             content={"error": "provider_unknown", "message": "Provider device id unavailable"},
         )
     sess = None
-    session_key = session or request.cookies.get(f"egdesk_visitor_{tunnel_id}")
+    force_fresh = (request.query_params.get("fresh") or "").strip() in ("1", "true", "yes")
+    session_key = None if force_fresh else (session or request.cookies.get(f"egdesk_visitor_{tunnel_id}"))
     if session_key and session_key in visitor_sessions:
         sess = visitor_sessions[session_key]
         if sess.tunnel_id != tunnel_id:
@@ -3418,7 +3421,19 @@ async def tunnel_webrtc_bootstrap(tunnel_id: str, request: Request, session: str
         tunnel_path=raw_path,
         ice_servers=ice_servers,
     )
-    return JSONResponse(content=payload)
+    response = JSONResponse(content=payload)
+    norm_host = normalize_host(host)
+    is_custom_domain = bool(norm_host and norm_host not in PRIMARY_DOMAINS)
+    response.set_cookie(
+        key=f"egdesk_visitor_{tunnel_id}",
+        value=sess.session_id,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        max_age=3600,
+        path="/" if is_custom_domain else f"/t/{tunnel_id}",
+    )
+    return response
 
 
 @app.websocket("/tunnel/visitor/signal")
@@ -3449,12 +3464,36 @@ async def tunnel_visitor_signal(websocket: WebSocket, tunnel_id: str, session: s
     print(
         f"🌐 Visitor signal WS tunnel={tunnel_id} session={session} peer={sess.visitor_peer}"
     )
+
+    async def _visitor_signal_heartbeat() -> None:
+        try:
+            while True:
+                await asyncio.sleep(VISITOR_SIGNAL_PING_SECONDS)
+                if websocket.client_state != WebSocketState.CONNECTED:
+                    break
+                sent = await _ws_send_json(
+                    websocket,
+                    {"type": "ping", "timestamp": datetime.now().isoformat()},
+                )
+                if not sent:
+                    break
+        except asyncio.CancelledError:
+            pass
+
+    heartbeat_task = asyncio.create_task(_visitor_signal_heartbeat())
     try:
         while True:
             try:
                 data = await websocket.receive_json()
             except WebSocketDisconnect:
                 break
+            if is_visitor_keepalive_message(data):
+                if data.get("type") == "ping":
+                    await _ws_send_json(
+                        websocket,
+                        {"type": "pong", "timestamp": data.get("timestamp") or datetime.now().isoformat()},
+                    )
+                continue
             if not isinstance(data, dict) or data.get("type") != "webrtc_signal":
                 continue
             signal = parse_webrtc_signal_payload(data)
@@ -3479,6 +3518,7 @@ async def tunnel_visitor_signal(websocket: WebSocket, tunnel_id: str, session: s
                 _send_provider,
             )
     finally:
+        heartbeat_task.cancel()
         drop_visitor_websocket(websocket)
 
 

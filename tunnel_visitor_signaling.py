@@ -22,6 +22,15 @@ CAP_VISITOR_SIGNALING = "tunnel_visitor_signaling"
 
 VISITOR_PEER_PREFIX = "visitor:"
 
+# Keep the visitor signaling socket from going idle behind proxies / load balancers.
+VISITOR_SIGNAL_PING_SECONDS = 20.0
+
+
+def is_visitor_keepalive_message(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    return data.get("type") in ("ping", "pong")
+
 
 def visitor_peer_id(session_id: str) -> str:
     sid = (session_id or "").strip()

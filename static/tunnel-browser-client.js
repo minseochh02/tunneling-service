@@ -37,8 +37,19 @@
     }
   }
 
-  async function loadBootstrap() {
-    const res = await fetch(bootstrapUrl, { credentials: 'include' });
+  async function loadBootstrap(opts) {
+    let url = bootstrapUrl;
+    if (opts && opts.fresh) {
+      try {
+        const parsed = new URL(bootstrapUrl, window.location.origin);
+        parsed.searchParams.delete('session');
+        parsed.searchParams.set('fresh', '1');
+        url = parsed.toString();
+      } catch (_) {
+        url = bootstrapUrl + (bootstrapUrl.indexOf('?') >= 0 ? '&' : '?') + 'fresh=1';
+      }
+    }
+    const res = await fetch(url, { credentials: 'include' });
     if (!res.ok) {
       throw new Error('Could not start tunnel session (' + res.status + ')');
     }
@@ -57,7 +68,17 @@
   }
 
   function sendSignal(ws, signal) {
-    ws.send(JSON.stringify({ type: 'webrtc_signal', signal: signal }));
+    const sock = ws || shellSession.ws;
+    if (!sock || sock.readyState !== WebSocket.OPEN) return;
+    sock.send(JSON.stringify({ type: 'webrtc_signal', signal: signal }));
+  }
+
+  function dcLooksOpen() {
+    return !!(shellSession.apiDc && shellSession.apiDc.readyState === 'open');
+  }
+
+  function signalingLooksOpen() {
+    return !!(shellSession.ws && shellSession.ws.readyState === WebSocket.OPEN);
   }
 
   function waitDcOpen(dc, timeoutMs) {
@@ -78,53 +99,11 @@
     });
   }
 
-  async function connectWebRtc(bootstrap, dcLabels, useDualDc) {
-    const pc = new RTCPeerConnection({ iceServers: bootstrap.ice_servers || [] });
-    let apiDc;
-    let assetsDc;
-    if (useDualDc) {
-      apiDc = pc.createDataChannel(dcLabels.api, { ordered: true });
-      assetsDc = pc.createDataChannel(dcLabels.assets, { ordered: true });
-    } else {
-      const legacyLabel = dcLabels.legacy || 'egdesk-tunnel';
-      apiDc = pc.createDataChannel(legacyLabel, { ordered: true });
-      assetsDc = apiDc;
-      console.log('[egdesk-bridge] single data channel', legacyLabel);
-    }
+  function attachSignalingHandlers(ws, pc, bootstrap) {
     const visitorPeer = bootstrap.visitor_peer_id;
-    const providerDevice = bootstrap.provider_device_id;
-
-    const ws = new WebSocket(bootstrap.signaling.websocket_url);
-    await waitWsOpen(ws);
-    console.log('[egdesk-bridge] signaling ws open, provider=' + providerDevice);
-    ws.addEventListener('close', (ev) => {
-      console.warn('[egdesk-bridge] signaling ws closed code=' + ev.code + ' reason=' + (ev.reason || ''));
-    });
-
-    pc.onicecandidate = (ev) => {
-      if (!ev.candidate) return;
-      sendSignal(ws, {
-        type: 'ice',
-        fromDeviceId: visitorPeer,
-        toDeviceId: providerDevice,
-        candidate: {
-          candidate: ev.candidate.candidate,
-          sdpMid: ev.candidate.sdpMid,
-          sdpMLineIndex: ev.candidate.sdpMLineIndex,
-        },
-      });
-    };
-
     const pendingIce = [];
-    let remoteDescSet = false;
+    let remoteDescSet = !!(pc && pc.remoteDescription);
     let signalChain = Promise.resolve();
-
-    pc.oniceconnectionstatechange = () => {
-      console.log('[egdesk-bridge] iceConnectionState=' + pc.iceConnectionState);
-    };
-    pc.onconnectionstatechange = () => {
-      console.log('[egdesk-bridge] connectionState=' + pc.connectionState);
-    };
 
     ws.onmessage = (ev) => {
       let msg;
@@ -133,14 +112,30 @@
       } catch {
         return;
       }
+      if (msg.type === 'ping') {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong', timestamp: msg.timestamp || Date.now() }));
+        }
+        return;
+      }
+      if (msg.type === 'pong') return;
       if (msg.type === 'relay_error') {
-        showError(msg.message || msg.code || 'Relay error');
+        const code = msg.code || '';
+        console.warn('[egdesk-bridge] relay_error', code, msg.message || '');
+        if (code === 'session_expired' || code === 'provider_offline') {
+          scheduleReconnect(code, code === 'session_expired' ? 'full' : 'signal');
+          return;
+        }
+        if (!shellSession.bridgeReady) {
+          showError(msg.message || code || 'Relay error');
+        }
         return;
       }
       if (msg.type !== 'webrtc_signal' || !msg.signal) return;
       const sig = msg.signal;
       if (sig.toDeviceId !== visitorPeer) return;
       signalChain = signalChain.then(async () => {
+        if (!pc || pc.signalingState === 'closed') return;
         if (sig.type === 'answer' && sig.sdp) {
           console.log('[egdesk-bridge] received answer, queued_ice=' + pendingIce.length);
           await pc.setRemoteDescription(sig.sdp);
@@ -167,6 +162,97 @@
       });
     };
 
+    ws.onclose = (ev) => {
+      console.warn(
+        '[egdesk-bridge] signaling ws closed code=' + ev.code + ' reason=' + (ev.reason || ''),
+      );
+      if (shellSession.ws === ws) {
+        shellSession.ws = null;
+      }
+      if (shellSession.leaving || shellSession.replacingSocket) return;
+      scheduleReconnect('signaling_closed', dcLooksOpen() ? 'signal' : 'full');
+    };
+  }
+
+  async function openSignalingSocket(bootstrap, pc) {
+    const ws = new WebSocket(bootstrap.signaling.websocket_url);
+    await waitWsOpen(ws);
+    console.log('[egdesk-bridge] signaling ws open, provider=' + bootstrap.provider_device_id);
+    attachSignalingHandlers(ws, pc, bootstrap);
+    shellSession.ws = ws;
+    return ws;
+  }
+
+  async function connectWebRtc(bootstrap, dcLabels, useDualDc) {
+    const pc = new RTCPeerConnection({ iceServers: bootstrap.ice_servers || [] });
+    let apiDc;
+    let assetsDc;
+    if (useDualDc) {
+      apiDc = pc.createDataChannel(dcLabels.api, { ordered: true });
+      assetsDc = pc.createDataChannel(dcLabels.assets, { ordered: true });
+    } else {
+      const legacyLabel = dcLabels.legacy || 'egdesk-tunnel';
+      apiDc = pc.createDataChannel(legacyLabel, { ordered: true });
+      assetsDc = apiDc;
+      console.log('[egdesk-bridge] single data channel', legacyLabel);
+    }
+    shellSession.pc = pc;
+    shellSession.apiDc = apiDc;
+    shellSession.assetsDc = assetsDc;
+    const visitorPeer = bootstrap.visitor_peer_id;
+    const providerDevice = bootstrap.provider_device_id;
+
+    const ws = await openSignalingSocket(bootstrap, pc);
+
+    pc.onicecandidate = (ev) => {
+      if (!ev.candidate) return;
+      sendSignal(shellSession.ws || ws, {
+        type: 'ice',
+        fromDeviceId: visitorPeer,
+        toDeviceId: providerDevice,
+        candidate: {
+          candidate: ev.candidate.candidate,
+          sdpMid: ev.candidate.sdpMid,
+          sdpMLineIndex: ev.candidate.sdpMLineIndex,
+        },
+      });
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      const ice = pc.iceConnectionState;
+      console.log('[egdesk-bridge] iceConnectionState=' + ice);
+      if (shellSession.leaving || shellSession.pc !== pc) return;
+      if (ice === 'connected' || ice === 'completed') {
+        if (shellSession._iceRecoverTimer) {
+          clearTimeout(shellSession._iceRecoverTimer);
+          shellSession._iceRecoverTimer = null;
+        }
+        return;
+      }
+      if (ice === 'failed') {
+        scheduleReconnect('ice_failed', 'full');
+        return;
+      }
+      if (ice === 'disconnected') {
+        if (shellSession._iceRecoverTimer) clearTimeout(shellSession._iceRecoverTimer);
+        shellSession._iceRecoverTimer = setTimeout(() => {
+          shellSession._iceRecoverTimer = null;
+          if (shellSession.pc !== pc) return;
+          const now = pc.iceConnectionState;
+          if (now === 'disconnected' || now === 'failed') {
+            scheduleReconnect('ice_disconnected', 'full');
+          }
+        }, 4000);
+      }
+    };
+    pc.onconnectionstatechange = () => {
+      console.log('[egdesk-bridge] connectionState=' + pc.connectionState);
+      if (shellSession.leaving || shellSession.pc !== pc) return;
+      if (pc.connectionState === 'failed') {
+        scheduleReconnect('pc_failed', 'full');
+      }
+    };
+
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     sendSignal(ws, {
@@ -183,9 +269,7 @@
     }
     console.log('[egdesk-bridge] data channel open');
 
-    ws.onclose = () => pc.close();
-
-    return { apiDc, assetsDc, pc, dualDc: useDualDc };
+    return { apiDc, assetsDc, pc, ws, dualDc: useDualDc };
   }
 
   function activeSwWorker() {
@@ -238,14 +322,21 @@
     }
   }
 
-  function notifySwDcState(worker, open) {
-    postToSw(worker, { type: 'egdesk-bridge-dc', open: !!open });
+  function notifySwDcState(worker, open, reconnecting) {
+    postToSw(worker, {
+      type: 'egdesk-bridge-dc',
+      open: !!open,
+      reconnecting: !!reconnecting,
+    });
   }
 
   function wireDcSwLifecycle(dc, pc) {
     const markClosed = () => {
       const apiOpen = shellSession.apiDc && shellSession.apiDc.readyState === 'open';
-      notifySwDcState(activeSwWorker(), apiOpen);
+      notifySwDcState(activeSwWorker(), apiOpen, shellSession.reconnecting);
+      if (!shellSession.leaving && !apiOpen && shellSession.bridgeReady) {
+        scheduleReconnect('dc_closed', 'full');
+      }
     };
     dc.addEventListener('close', markClosed);
     dc.addEventListener('error', markClosed);
@@ -254,7 +345,13 @@
         markClosed();
       }
     });
-    window.addEventListener('pagehide', markClosed);
+    if (!shellSession._pageHideBound) {
+      shellSession._pageHideBound = true;
+      window.addEventListener('pagehide', () => {
+        shellSession.leaving = true;
+        markClosed();
+      });
+    }
   }
 
   async function registerServiceWorker() {
@@ -726,8 +823,23 @@
     apiDc: null,
     assetsDc: null,
     pc: null,
+    ws: null,
+    bootstrap: null,
+    dcLabels: null,
+    dualDc: false,
+    proto: null,
+    muxByLabel: null,
     reg: null,
     pendingSwReregister: null,
+    leaving: false,
+    replacingSocket: false,
+    reconnecting: false,
+    reconnectInFlight: false,
+    reconnectAttempt: 0,
+    reconnectTimer: null,
+    bridgeReady: false,
+    _iceRecoverTimer: null,
+    _dcHeartbeat: null,
     async reregisterSwBridge(reason) {
       const worker = activeSwWorker();
       if (!worker || !this.apiDc || this.apiDc.readyState !== 'open') {
@@ -737,7 +849,7 @@
       }
       worker.postMessage(swInitPayload());
       const ack = await postBridgeHostToSw(worker);
-      notifySwDcState(worker, true);
+      notifySwDcState(worker, true, false);
       console.log(
         '[egdesk-bridge] re-registered shell with SW',
         reason || 'unknown',
@@ -746,6 +858,178 @@
       return ack;
     },
   };
+
+  function closeCurrentPeer() {
+    const ws = shellSession.ws;
+    const pc = shellSession.pc;
+    shellSession.replacingSocket = true;
+    shellSession.ws = null;
+    shellSession.pc = null;
+    shellSession.apiDc = null;
+    shellSession.assetsDc = null;
+    if (ws) {
+      try {
+        ws.close();
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    if (pc) {
+      try {
+        pc.close();
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    shellSession.replacingSocket = false;
+  }
+
+  function detachCurrentMuxes() {
+    const muxByLabel = shellSession.muxByLabel;
+    if (!muxByLabel) return;
+    const seen = [];
+    for (const key of Object.keys(muxByLabel)) {
+      const mux = muxByLabel[key];
+      if (!mux || seen.indexOf(mux) >= 0) continue;
+      seen.push(mux);
+      try {
+        mux.detach();
+      } catch (_) {
+        /* ignore */
+      }
+    }
+  }
+
+  function attachMuxes(apiDc, assetsDc) {
+    const Proto = shellSession.proto;
+    const dcLabels = shellSession.dcLabels;
+    const muxByLabel = shellSession.muxByLabel || {};
+    detachCurrentMuxes();
+    if (shellSession.dualDc) {
+      const muxApi = new Proto.TunnelDcMux(apiDc);
+      const muxAssets = new Proto.TunnelDcMux(assetsDc);
+      muxApi.attach();
+      muxAssets.attach();
+      muxByLabel[dcLabels.api] = muxApi;
+      muxByLabel[dcLabels.assets] = muxAssets;
+    } else {
+      const mux = new Proto.TunnelDcMux(apiDc);
+      mux.attach();
+      muxByLabel[dcLabels.api] = mux;
+      muxByLabel[dcLabels.assets] = mux;
+      muxByLabel[dcLabels.legacy] = mux;
+    }
+    shellSession.muxByLabel = muxByLabel;
+    return muxByLabel;
+  }
+
+  function scheduleReconnect(reason, mode) {
+    if (shellSession.leaving || !shellSession.bridgeReady) return;
+    if (shellSession.reconnectInFlight || shellSession.reconnectTimer) return;
+    const delay = Math.min(15000, 400 * Math.pow(2, shellSession.reconnectAttempt));
+    shellSession.reconnectAttempt += 1;
+    shellSession.reconnecting = true;
+    notifySwDcState(activeSwWorker(), dcLooksOpen(), true);
+    console.warn(
+      '[egdesk-bridge] reconnect scheduled',
+      reason || '',
+      mode || 'full',
+      delay + 'ms',
+      'attempt=' + shellSession.reconnectAttempt,
+    );
+    shellSession.reconnectTimer = setTimeout(() => {
+      shellSession.reconnectTimer = null;
+      void runReconnect(mode || 'full', reason);
+    }, delay);
+  }
+
+  async function reopenSignaling() {
+    let bootstrap = shellSession.bootstrap;
+    if (!bootstrap) {
+      bootstrap = await loadBootstrap();
+      shellSession.bootstrap = bootstrap;
+    }
+    try {
+      await openSignalingSocket(bootstrap, shellSession.pc);
+      return true;
+    } catch (err) {
+      console.warn(
+        '[egdesk-bridge] signaling reopen failed',
+        err && err.message ? err.message : err,
+      );
+      bootstrap = await loadBootstrap({ fresh: true });
+      shellSession.bootstrap = bootstrap;
+      return false;
+    }
+  }
+
+  async function rebuildWebRtc() {
+    notifySwDcState(activeSwWorker(), false, true);
+    closeCurrentPeer();
+    detachCurrentMuxes();
+    let bootstrap;
+    try {
+      bootstrap = await loadBootstrap();
+    } catch (_) {
+      bootstrap = await loadBootstrap({ fresh: true });
+    }
+    if (!bootstrap || !bootstrap.signaling || !bootstrap.signaling.websocket_url) {
+      bootstrap = await loadBootstrap({ fresh: true });
+    }
+    shellSession.bootstrap = bootstrap;
+    const { apiDc, assetsDc, pc } = await connectWebRtc(
+      bootstrap,
+      shellSession.dcLabels,
+      shellSession.dualDc,
+    );
+    shellSession.apiDc = apiDc;
+    shellSession.assetsDc = assetsDc;
+    shellSession.pc = pc;
+    attachMuxes(apiDc, assetsDc);
+    wireDcSwLifecycle(apiDc, pc);
+    if (shellSession.dualDc && assetsDc !== apiDc) {
+      wireDcSwLifecycle(assetsDc, pc);
+    }
+    if (shellSession.reg) {
+      await ensureSwBridgeRegistration(shellSession.reg);
+    } else {
+      await shellSession.reregisterSwBridge('reconnect');
+    }
+  }
+
+  async function runReconnect(mode, reason) {
+    if (shellSession.leaving || shellSession.reconnectInFlight) return;
+    shellSession.reconnectInFlight = true;
+    shellSession.reconnecting = true;
+    notifySwDcState(activeSwWorker(), dcLooksOpen(), true);
+    try {
+      if (mode === 'signal' && dcLooksOpen()) {
+        const reopened = await reopenSignaling();
+        if (reopened && dcLooksOpen() && signalingLooksOpen()) {
+          shellSession.reconnectAttempt = 0;
+          shellSession.reconnecting = false;
+          notifySwDcState(activeSwWorker(), true, false);
+          console.log('[egdesk-bridge] signaling restored without dropping WebRTC', reason || '');
+          return;
+        }
+      }
+      await rebuildWebRtc();
+      shellSession.reconnectAttempt = 0;
+      shellSession.reconnecting = false;
+      notifySwDcState(activeSwWorker(), dcLooksOpen(), false);
+      console.log('[egdesk-bridge] WebRTC reconnected', reason || '');
+    } catch (err) {
+      console.warn(
+        '[egdesk-bridge] reconnect failed',
+        err && err.message ? err.message : err,
+      );
+      shellSession.reconnectInFlight = false;
+      scheduleReconnect(reason || 'reconnect_failed', 'full');
+      return;
+    } finally {
+      shellSession.reconnectInFlight = false;
+    }
+  }
 
   function installEarlySwHooks(reg) {
     navigator.serviceWorker.addEventListener('message', (ev) => {
@@ -831,6 +1115,11 @@
       const bootstrap = await loadBootstrap();
       const reg = await registerServiceWorker();
       shellSession.reg = reg;
+      shellSession.proto = Proto;
+      shellSession.dcLabels = dcLabels;
+      shellSession.dualDc = dualDc;
+      shellSession.bootstrap = bootstrap;
+      shellSession.muxByLabel = {};
       installEarlySwHooks(reg);
       const earlyWorker = reg.active || navigator.serviceWorker.controller;
       if (earlyWorker) {
@@ -841,21 +1130,7 @@
       shellSession.assetsDc = assetsDc;
       shellSession.pc = pc;
 
-      const muxByLabel = {};
-      if (dualDc) {
-        const muxApi = new Proto.TunnelDcMux(apiDc);
-        const muxAssets = new Proto.TunnelDcMux(assetsDc);
-        muxApi.attach();
-        muxAssets.attach();
-        muxByLabel[dcLabels.api] = muxApi;
-        muxByLabel[dcLabels.assets] = muxAssets;
-      } else {
-        const mux = new Proto.TunnelDcMux(apiDc);
-        mux.attach();
-        muxByLabel[dcLabels.api] = mux;
-        muxByLabel[dcLabels.assets] = mux;
-        muxByLabel[dcLabels.legacy] = mux;
-      }
+      const muxByLabel = attachMuxes(apiDc, assetsDc);
 
       initSwBridge(reg, muxByLabel, Proto.pickTunnelDcLabel);
       await ensureSwBridgeRegistration(reg);
@@ -868,14 +1143,15 @@
       if (dualDc && assetsDc !== apiDc) {
         wireDcSwLifecycle(assetsDc, pc);
       }
-      notifySwDcState(activeSwWorker(), apiDc.readyState === 'open');
+      notifySwDcState(activeSwWorker(), apiDc.readyState === 'open', false);
+      shellSession.bridgeReady = true;
 
       if (shellSession._dcHeartbeat) {
         clearInterval(shellSession._dcHeartbeat);
       }
       shellSession._dcHeartbeat = setInterval(function () {
         if (!shellSession.apiDc || shellSession.apiDc.readyState !== 'open') return;
-        notifySwDcState(activeSwWorker(), true);
+        notifySwDcState(activeSwWorker(), true, shellSession.reconnecting);
       }, 3000);
 
       hideProgress();
