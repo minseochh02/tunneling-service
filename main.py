@@ -30,6 +30,7 @@ from koneps_router import koneps_router, handle_koneps_http
 from bidnotice_router import bidnotice_router, handle_bidnotice_http
 from smpp_router import smpp_router, handle_smpp_http
 from kstartup_router import kstartup_router, handle_kstartup_http
+from public_notices_router import notices_router, handle_notices_http
 from unipass_router import unipass_router
 from fedex_router import fedex_router
 from fedex_ship_router import fedex_ship_router
@@ -181,6 +182,7 @@ app.include_router(koneps_router)
 app.include_router(bidnotice_router)
 app.include_router(smpp_router)
 app.include_router(kstartup_router)
+app.include_router(notices_router)
 app.include_router(unipass_router)
 app.include_router(fedex_router)
 app.include_router(fedex_ship_router)
@@ -1615,6 +1617,11 @@ async def root(request: Request):
             "tools": "/kstartup/tools",
             "call": "/kstartup/tools/call",
             "tunnel": "/t/{tunnelId}/kstartup/tools/call",
+        },
+        "notices": {
+            "tools": "/notices/tools",
+            "call": "/notices/tools/call",
+            "tunnel": "/t/{tunnelId}/notices/tools/call",
         },
         "smpp": {
             "tools": "/smpp/tools",
@@ -4217,6 +4224,26 @@ async def _handle_tunnel_request(
         return await handle_kstartup_http(request.method, path[len("kstartup/"):], body)
 
     # ============================================
+    # Public notices (D2B, 나라장터 extras, public corporations, ministry grants) — handled on this gateway.
+    # ============================================
+    if path == "notices/tools" or path.startswith("notices/tools/"):
+        authorized, auth_err = verify_tunnel_public_data_api_key(
+            supabase, tunnel_id, request.headers.get("X-Api-Key"), service_label="Notices"
+        )
+        if not authorized:
+            return JSONResponse(status_code=auth_err["status_code"], content=auth_err["content"])
+
+        body = None
+        if request.method == "POST":
+            try:
+                raw = await request.body()
+                body = json.loads(raw.decode() or "{}") if raw else {}
+            except Exception:
+                body = {}
+        print(f"📑 Notices gateway: {request.method} /{path} for tunnel {tunnel_id}")
+        return await handle_notices_http(request.method, path[len("notices/"):], body)
+
+    # ============================================
     # SMPP (기술개발제품 인증현황) — handled on this gateway. Dataset 3033913.
     # ============================================
     if path == "smpp/tools" or path.startswith("smpp/tools/"):
@@ -4270,6 +4297,8 @@ async def _handle_tunnel_request(
         "bidnotice/tools/call",
         "kstartup/tools",
         "kstartup/tools/call",
+        "notices/tools",
+        "notices/tools/call",
         "smpp/tools",
         "smpp/tools/call",
     }
