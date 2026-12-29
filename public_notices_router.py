@@ -73,7 +73,7 @@ class Op:
     params: dict[str, str] = field(default_factory=dict)
     detail: str = ""
     detail_keys: tuple[str, ...] = ()
-    amount_unit: int = 1
+    oldest_first: bool = False  # the API lists oldest first, so the newest are on its last page
 
 
 @dataclass(frozen=True)
@@ -230,14 +230,6 @@ KWATER_SPEC = {
     "type": "cntrctDivNm",
     "contact": "bsnsChargerTelno",
 }
-KWATER_PLAN = {
-    "title": "tndrPblancNm",
-    "orderMonth": "ordgYearMonth",
-    "amount": "cntrwkam",
-    "method": "ctrmthdNm",
-    "type": "cntrctDivNm",
-    "contact": "chargerTelno",
-}
 
 G2B_DATES = Dates("g2b", "inqryBgnDt", "inqryEndDt", (6, 0), "등록일")
 JSON_TYPE = {"type": "json"}
@@ -253,6 +245,8 @@ def _g2b_ops(prefix: str, fields: dict[str, Any], title_param: str, agency_param
     }
 
 
+# Left out because the published data stopped: 해외 방산 입찰정보 15158420 (2019, and it ignores the dates asked for),
+# 수자원공사 발주계획 15102588 (nothing in the months of 2022-2026 tried on 2026-12-29).
 SOURCES: dict[str, Source] = {
     # 방위사업청 국방전자조달 (D2B)
     "d2b-bids": Source(
@@ -325,27 +319,9 @@ SOURCES: dict[str, Source] = {
         "defense", "D2B 계약정보", "방위사업청", "contract", 15158419, 100, D2B + "CntrctInfoService",
         Dates("ymd", "cntrctDateBegin", "cntrctDateEnd", basis="계약일"),
         {
-            "domestic": Op("getDmstcCntrctInfoList", D2B_CONTRACT, title_param="cntrctNm"),
-            "facility": Op("getFcltyCntrctInfoList", D2B_CONTRACT, title_param="cntrctNm"),
+            "domestic": Op("getDmstcCntrctInfoList", D2B_CONTRACT, title_param="cntrctNm", oldest_first=True),
+            "facility": Op("getFcltyCntrctInfoList", D2B_CONTRACT, title_param="cntrctNm", oldest_first=True),
             "overseas": Op("getOutnatnCntrctInfoList", D2B_CONTRACT),
-        },
-    ),
-    "d2b-export": Source(
-        "defense", "해외 방산 입찰정보", "방위사업청", "bid", 15158420, 100, D2B + "DCAIBidInfoService",
-        Dates("ymd", "bidFrom", "bidTo", (30, 60), "입찰기간"),
-        {
-            "overseas": Op(
-                "getDCAIBidInfoList",
-                {
-                    "title": ("bidNameKor", "bidNameEng"),
-                    "agency": "orgPlaceNm",
-                    "posted": ("infoAcquireFrom", "bidFrom"),
-                    "deadline": "bidTo",
-                    "type": "anucTypeNm",
-                },
-                detail="getDCAIBidInfoDetail",
-                detail_keys=("seqn",),
-            ),
         },
     ),
     "d2b-agencies": Source(
@@ -412,17 +388,6 @@ SOURCES: dict[str, Source] = {
         {"goods": Op("gdsList", KWATER_SPEC), "service": Op("servcList", KWATER_SPEC)},
         {"_type": "json"},
     ),
-    "kwater-plans": Source(
-        "corporations", "수자원공사 발주계획", "한국수자원공사", "plan", 15102588, 10000, "B500001/ebid/ordg2",
-        Dates("months", "searchDt", default=(0, 31), basis="발주월"),
-        {
-            # The amount is published in millions of won.
-            "goods": Op("gds", KWATER_PLAN, amount_unit=1_000_000),
-            "service": Op("servc", KWATER_PLAN, amount_unit=1_000_000),
-            "construction": Op("cntrwk", KWATER_PLAN, amount_unit=1_000_000),
-        },
-        {"_type": "json"},
-    ),
     "kwater-results": Source(
         "corporations", "수자원공사 입찰결과", "한국수자원공사", "result", 15101635, 10000, "B500001/ebid/tndr3",
         MONTHS,
@@ -450,6 +415,7 @@ SOURCES: dict[str, Source] = {
                     "type": "cstrtnJobGbNm",
                     "status": "bidProgrsStatus",
                 },
+                oldest_first=True,
             )
         },
     ),
@@ -541,6 +507,7 @@ SOURCES: dict[str, Source] = {
                     "status": "BID_PROGRS_STTUS_NM",
                     "url": "BID_POP_OUT_URL",
                 },
+                oldest_first=True,
             )
         },
         page_param="P_PAGE_NO", rows_param="P_PAGE_SIZE",
@@ -579,6 +546,7 @@ SOURCES: dict[str, Source] = {
                     "type": "PRCURE_SE_CD_NM",
                     "url": "CONT_POP_OUT_URL",
                 },
+                oldest_first=True,
             )
         },
         page_param="P_PAGE_NO", rows_param="P_PAGE_SIZE",
@@ -600,7 +568,7 @@ SOURCES: dict[str, Source] = {
             )
         },
         {"returnType": "json"}, key_param="ServiceKey",
-        max_rows=99,  # the page lists numOfRows as two digits
+        max_rows=10,  # it sends 10 whatever is asked
     ),
     "subsidies": Source(
         "grants", "국고보조금 공모사업", "보조금통합포털", "grant", 15156853, 10000, "1051000/MoefOpenAPI2025",
@@ -662,6 +630,7 @@ SOURCES: dict[str, Source] = {
                     "summary": "sprtBizPurpose",
                     "url": "sprtBizUrl",
                 },
+                oldest_first=True,
             )
         },
     ),
@@ -714,7 +683,7 @@ DETAIL_LABELS = {
 GROUPS = {
     "defense": (
         "notices_defense",
-        "방위사업청 국방전자조달(D2B) 입찰공고, 공개수의, 조달계획, 입찰결과, 계약, 해외 방산입찰. "
+        "방위사업청 국방전자조달(D2B) 입찰공고, 공개수의, 조달계획, 입찰결과, 계약. "
         "하루 호출 한도가 기능별 100회로 매우 적으니 같은 검색을 반복하지 마세요.",
     ),
     "procurement": (
@@ -862,8 +831,15 @@ def _access_error(source: Source) -> RuntimeError:
     )
 
 
+class RangeError(RuntimeError):
+    """The API refused the period as too long."""
+
+
 def parse_reply(source: Source, status: int, text: str) -> dict[str, Any]:
     raw = (text or "").lstrip("\ufeff \t\r\n")
+    if raw[:1] in ("{", "["):
+        # 보조금통합포털 leaves XML wrappers inside its JSON texts.
+        raw = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", raw, flags=re.S)
     data: Any = None
     try:
         data = json.loads(raw) if raw[:1] in ("{", "[") else _xml_to_data(safe_xml_fromstring(raw))
@@ -887,7 +863,8 @@ def parse_reply(source: Source, status: int, text: str) -> dict[str, Any]:
     no_data = code in ("03", "3", "INFO-200") or "NODATA" in re.sub(r"[\s_]", "", message.upper())
     fine = not code or not code.strip("0") or re.search(r"NORMAL|SUCCESS|^OK$|정상|성공", message, re.I)
     if not rows and not no_data and not fine:
-        raise RuntimeError(f"{source.label} API 오류 ({code}): {message or '설명 없음'}")
+        kind = RangeError if code == "07" else RuntimeError
+        raise kind(f"{source.label} API 오류 ({code}): {message or '설명 없음'}")
     # A failure can arrive in a shape with no code at all; do not report that as "no notices".
     if not rows and not code and not _find(data, "totalcount", "totalcnt"):
         raise RuntimeError(f"{source.label} API 응답 형식을 알 수 없습니다.")
@@ -937,9 +914,9 @@ def _when(raw: Any) -> str:
     return text
 
 
-def _amount(raw: Any, unit: int) -> int | None:
+def _amount(raw: Any) -> int | None:
     try:
-        value = round(float(re.sub(r"[,\s원]", "", str(raw))) * unit)
+        value = round(float(re.sub(r"[,\s원]", "", str(raw))))
     except (ValueError, OverflowError):
         return None
     return value or None
@@ -956,6 +933,8 @@ def _is_open(item: dict[str, Any], now: datetime) -> bool | None:
     status = item.get("status", "")
     if "취소" in status:
         return False
+    if item.get("deadline", "9999") < item.get("start", ""):
+        return None  # a typing mistake at the agency, such as last year's number in January
     deadlines = [
         value if len(value) > 10 else f"{value} 23:59"
         for value in (item.get("registrationDeadline", ""), item.get("deadline", ""))
@@ -987,7 +966,7 @@ def normalize(source_id: str, category: str, row: dict[str, Any], now: datetime)
         if name in DATE_FIELDS:
             value = _when(value)
         elif name == "amount":
-            value = _amount(value, op.amount_unit)
+            value = _amount(value)
         elif name == "url":
             value = _url(value)
         if value not in ("", None):
@@ -996,6 +975,7 @@ def normalize(source_id: str, category: str, row: dict[str, Any], now: datetime)
         item["orderMonth"] = f"{item.pop('orderYear')}-{str(item.get('orderMonth', '')).zfill(2)}"
     elif "orderMonth" in item:
         item["orderMonth"] = _when(item["orderMonth"])[:7]
+    item["title"] = item["title"] or item.get("number", "")  # overseas D2B contracts have no name
     if category:
         item["category"] = CATEGORY_LABELS[category]
     if source.kind in ("bid", "spec", "grant"):
@@ -1028,15 +1008,15 @@ def _number(raw: Any, default: int, highest: int) -> int:
 def _period(rule: Dates, args: dict, today: date) -> tuple[date, date]:
     start, end = _parse_day(args.get("startDate"), "startDate"), _parse_day(args.get("endDate"), "endDate")
     before, after = rule.default
+    limit = G2B_MAX_DAYS if rule.kind == "g2b" else MAX_DAYS
     if start is None and end is None:
         start, end = today - timedelta(days=before), today + timedelta(days=after)
     elif end is None:
-        end = start + timedelta(days=before + after)
+        end = min(max(start, today + timedelta(days=after)), start + timedelta(days=limit - 1))
     elif start is None:
         start = end - timedelta(days=before + after)
     if end < start:
         start, end = end, start
-    limit = G2B_MAX_DAYS if rule.kind == "g2b" else MAX_DAYS
     if rule.kind not in ("year", "none") and (end - start).days + 1 > limit:
         raise RuntimeError(f"조회기간은 최대 {limit}일입니다. startDate/endDate를 줄이세요.")
     return start, end
@@ -1062,9 +1042,60 @@ def _queries(source_id: str, category: str, rule: Dates, start: date, end: date)
     if (source_id, category) == ("d2b-bids", "overseas"):
         # This one insists on opening dates, which come after the notice date.
         query |= {"opengDateBegin": f"{start:%Y%m%d}", "opengDateEnd": f"{end + timedelta(days=90):%Y%m%d}"}
-    if source_id == "g2b-plans":
-        query |= {"orderBgnYm": f"{start:%Y%m}", "orderEndYm": f"{_add_months(end, 6):%Y%m}"}
     return [query]
+
+
+async def _fetch_list(fetch, query: dict, page_param: str, rows_param: str, page_size: int, op: Op, skip: int, count: int):
+    """Total matches and `count` rows after `skip`, newest first where the API's order is known."""
+
+    async def page(number: int) -> dict[str, Any]:
+        return await fetch({**query, page_param: number, rows_param: page_size})
+
+    first = await page(1)
+    total = first["totalCount"]
+    if total <= len(first["items"]):  # everything fits in one page, so the order can be put right here
+        rows = first["items"][::-1] if op.oldest_first else list(first["items"])
+        names = op.fields.get("posted", ())
+        names = (names,) if isinstance(names, str) else names
+        rows.sort(key=lambda row: next((str(row[name]) for name in names if row.get(name)), ""), reverse=True)
+        return total, rows[skip : skip + count]
+    if op.oldest_first:
+        start, stop = max(0, total - skip - count), max(0, total - skip)
+    else:
+        start, stop = min(skip, total), min(skip + count, total)
+    if start >= stop:
+        return total, []
+    numbers = range(start // page_size + 1, (stop - 1) // page_size + 2)
+    replies = await asyncio.gather(*(page(number) for number in numbers if number > 1))
+    replies = [first, *replies] if numbers[0] == 1 else replies
+    # Each page keeps its own place, also when the API sends fewer rows than asked.
+    rows = [
+        row
+        for number, reply in zip(numbers, replies)
+        for place, row in enumerate(reply["items"], (number - 1) * page_size)
+        if start <= place < stop
+    ]
+    return total, rows[::-1] if op.oldest_first else rows
+
+
+# 발주계획 also limits the order months in one request, and the limit is not published.
+# Tried from wide to narrow; the last one that worked is tried first next time.
+_order_months = [6, 2, 1, 0]
+
+
+async def _fetch_order_plans(fetch, end: date, start: date) -> tuple[int, list[dict[str, Any]], str]:
+    for months in list(_order_months):
+        last = _add_months(end, months)
+        try:
+            total, rows = await fetch({"orderBgnYm": f"{start:%Y%m}", "orderEndYm": f"{last:%Y%m}"})
+        except RangeError:
+            if months == _order_months[-1]:
+                raise
+            continue
+        while _order_months[0] > months:
+            _order_months.pop(0)
+        return total, rows, f", 발주월 {start:%Y-%m} ~ {last:%Y-%m}"
+    raise AssertionError("unreachable")
 
 
 def _contains(item: dict[str, Any], names: tuple[str, ...], wanted: str) -> bool:
@@ -1095,26 +1126,34 @@ async def _search_one(source_id: str, category: str, args: dict, now: datetime) 
 
     open_only = bool(args.get("openOnly")) and source.kind in ("bid", "spec", "grant")
     filtering = bool(here) or open_only
-    size = source.max_rows if filtering else min(display, source.max_rows)
+    size = MAX_ROWS if filtering else display
+    skip = (page - 1) * size
     queries = _queries(source_id, category, rule, start, end)
+    order_note = ""
 
     async def fetch(query: dict[str, Any]) -> dict[str, Any]:
         return await call_api(source, op.path, {**params, **query})
 
     if rule.kind == "g2b":
-        async def fetch_g2b(query: dict[str, Any]) -> dict[str, Any]:
-            return await call_api(source, op.path, query)
+        async def fetch_g2b(more: dict[str, str]) -> tuple[int, list[dict[str, Any]]]:
+            return await fetch_newest(
+                fetch, {**queries[0], **more}, (rule.begin, rule.end), skip=skip, count=size, page_size=MAX_ROWS
+            )
 
-        total, rows = await fetch_newest(
-            fetch_g2b, {**params, **queries[0]}, (rule.begin, rule.end),
-            skip=(page - 1) * size, count=size, page_size=MAX_ROWS,
-        )
+        if source_id == "g2b-plans":
+            total, rows, order_note = await _fetch_order_plans(fetch_g2b, end, start)
+        else:
+            total, rows = await fetch_g2b({})
     else:
-        pages = await asyncio.gather(
-            *(fetch({**query, source.page_param: page, source.rows_param: size}) for query in queries)
+        # As many rows as one call gives: the calls are what is limited.
+        lists = await asyncio.gather(
+            *(
+                _fetch_list(fetch, query, source.page_param, source.rows_param, source.max_rows, op, skip, size)
+                for query in queries
+            )
         )
-        total = sum(reply["totalCount"] for reply in pages)
-        rows = [row for reply in pages for row in reply["items"]]
+        total = sum(count for count, _ in lists)
+        rows = [row for _, part in lists for row in part]
 
     items = []
     for row in rows:
@@ -1135,7 +1174,7 @@ async def _search_one(source_id: str, category: str, args: dict, now: datetime) 
         "items": items,
         "filtering": filtering,
         "display": display,
-        "period": f"{rule.basis} {period}".strip(),
+        "period": f"{rule.basis} {period}".strip() + order_note,
     }
 
 
@@ -1179,6 +1218,8 @@ async def search(group: str, args: dict) -> dict[str, Any]:
             notes.append(f"전체 {total:,}건 중 {read:,}건만 읽고 조건을 적용했습니다. page를 늘리면 다음 건을 읽습니다.")
         if args.get("openOnly") and any(item.get("isOpen") is None for item in items):
             notes.append("마감일이 제공되지 않은 공고가 포함되어 있습니다.")
+    if source_id == "subsidies" and not str(args.get("title") or "").strip():
+        notes.append("title 없이 찾으면 공모가 아닌 보조사업까지 모두 나옵니다. title 키워드를 넣으세요.")
     if category and category not in source.ops:
         notes.append(f"{source.label}은 분류 검색이 없어 전체를 조회했습니다.")
     if not items:

@@ -3,7 +3,7 @@
 import json
 import os
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import patch
 
 import httpx
@@ -64,6 +64,7 @@ class ReplyTests(unittest.TestCase):
 
 
 class NormalizeTests(unittest.TestCase):
+    d2b = SOURCES["d2b-bids"]
     now = datetime(2026, 12, 29, 15, 0, tzinfo=KST)
 
     def test_open_uses_the_earliest_deadline(self):
@@ -75,11 +76,22 @@ class NormalizeTests(unittest.TestCase):
         self.assertIsNone(normalize("msit-calls", "", {"subject": "공고"}, self.now)["isOpen"])
 
     def test_amounts_months_and_links(self):
-        self.assertEqual(normalize("kwater-plans", "goods", {"cntrwkam": "1,250"}, self.now)["amount"], 1_250_000_000)
+        self.assertEqual(normalize("kwater-bids", "goods", {"tndrPlnprc": "1,250"}, self.now)["amount"], 1250)
         lh = normalize("lh-plans", "", {"orderExpectYr": "2027", "orderExpectMonth": "3"}, self.now)
         self.assertEqual(lh["orderMonth"], "2027-03")
         self.assertNotIn("url", normalize("koica-bids", "", {"BID_POP_OUT_URL": "javascript:alert(1)"}, self.now))
         self.assertEqual(normalize("mss-calls", "", {"viewUrl": "https://a.kr/?x=1&amp;y=2"}, self.now)["url"], "https://a.kr/?x=1&y=2")
+
+    def test_deadline_before_the_start_is_a_typing_mistake(self):
+        row = {"title": "모집", "applicationStartDate": "2026-12-29", "applicationEndDate": "2026-01-18"}
+        self.assertIsNone(normalize("mss-calls", "", row, self.now)["isOpen"])
+
+    def test_contract_without_a_name_shows_its_number(self):
+        self.assertEqual(normalize("d2b-contracts", "overseas", {"cntrctNo": "KD64"}, self.now)["title"], "KD64")
+
+    def test_xml_wrappers_inside_json_are_removed(self):
+        text = json.dumps({"response": {"body": {"items": {"item": [{"a": "<![CDATA[[\"x\"]\n]]>"}]}, "totalCount": 1}}})
+        self.assertEqual(parse_reply(self.d2b, 200, text)["items"], [{"a": '["x"]\n'}])
 
     def test_every_source_has_a_title(self):
         for name, source in SOURCES.items():
@@ -146,9 +158,9 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
                 {"item": {"subject": "AI 드론 과제 공고"}}, {"item": {"subject": "기타 공고"}}]}}}
         )
         result = await execute_tool("notices_grants", {"source": "msit-calls", "title": "ai 과제"})
-        self.assertEqual([item["title"] for item in result["items"]], ["AI 드론 과제 공고"])
-        self.assertIn("9,742건 중 2건", result["hint"])
-        self.assertEqual(self.requests[0][1]["numOfRows"], 99)
+        self.assertEqual({item["title"] for item in result["items"]}, {"AI 드론 과제 공고"})
+        self.assertIn("전체 9,742건 중", result["hint"])
+        self.assertEqual([params["pageNo"] for _, params in self.requests], list(range(1, 11)))
 
     async def test_g2b_period_is_split_into_weeks(self):
         self.answer = lambda *_: '{"response":{"header":{"resultCode":"00"},"body":{"items":[],"totalCount":0}}}'
@@ -175,6 +187,49 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         )
         result = await execute_tool("notices_grants", {"source": "mss-calls", "openOnly": True})
         self.assertEqual([item["title"] for item in result["items"]], ["빠름", "늦음", "미정"])
+
+    async def test_newest_come_first_when_the_api_lists_oldest_first(self):
+        def answer(_path, params):
+            numbers = range((params["pageNo"] - 1) * 100 + 1, min(params["pageNo"] * 100, 250) + 1)
+            return d2b_xml(*({"bidnmKor": n, "tndrbidRegDt": "20261229"} for n in numbers), total=250)
+
+        self.answer = answer
+        for page, expected in ((1, ["250", "249", "248"]), (17, ["202", "201", "200"]), (84, ["1"]), (85, [])):
+            result = await execute_tool("notices_corporations", {"source": "lh-bids", "display": 3, "page": page})
+            self.assertEqual([item["title"] for item in result["items"]], expected)
+        self.assertEqual(len(self.requests), 3)
+
+    async def test_one_page_is_sorted_here(self):
+        self.answer = lambda *_: d2b_xml(
+            {"caseNm": "이전", "regiDt": "20261218"}, {"caseNm": "최신", "regiDt": "20261229"}, {"caseNm": "중간", "regiDt": "20261220"}
+        )
+        titles = []
+        for page in (1, 2):
+            result = await execute_tool("notices_corporations", {"source": "kdhc-bids", "display": 2, "page": page})
+            titles += [item["title"] for item in result["items"]]
+        self.assertEqual(titles, ["최신", "중간", "이전"])
+
+    async def test_order_plans_ask_for_fewer_months_when_refused(self):
+        def answer(_path, params):
+            if int(params["orderEndYm"]) > 202701:
+                return '{"nkoneps.com.response.ResponseError":{"header":{"resultCode":"07","resultMsg":"입력범위값 초과 에러"}}}'
+            return '{"response":{"header":{"resultCode":"00"},"body":{"items":[{"bizNm":"계획"}],"totalCount":1}}}'
+
+        self.answer = answer
+        args = {"source": "g2b-plans", "category": "service", "startDate": "20261229", "endDate": "20261229"}
+        with patch.object(notices, "_order_months", [6, 2, 1, 0]):
+            result = await execute_tool("notices_procurement", args)
+            self.assertEqual([item["title"] for item in result["items"]], ["계획"])
+            self.assertIn("발주월 2026-12 ~ 2027-01", result["period"])
+            self.assertEqual(len(self.requests), 3)
+            await execute_tool("notices_procurement", {**args, "title": "x"})
+            self.assertEqual(len(self.requests), 4)
+
+    async def test_start_alone_searches_up_to_today(self):
+        today = datetime.now(KST).date()
+        start = today - timedelta(days=20)
+        result = await execute_tool("notices_procurement", {"source": "g2b-awards", "category": "service", "startDate": f"{start:%Y%m%d}"})
+        self.assertIn(f"{start} ~ {today}", result["period"])
 
     async def test_detail_round_trip(self):
         row = {"bidNm": "정비", "demandYear": "2026", "orntCode": "LMR", "dcsNo": "1", "pblancNo": "LMR1", "pblancOdr": "1"}
