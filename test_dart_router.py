@@ -5,6 +5,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 import zipfile
 from datetime import datetime
@@ -13,7 +14,8 @@ from unittest.mock import patch
 import httpx
 
 import dart_router as dart
-from dart_router import KST, document_text, execute_tool, handle_dart_http, normalize_name, report_periods
+from dart_document import document_text
+from dart_router import KST, execute_tool, handle_dart_http, normalize_name, report_periods
 
 KEY = "secret-dart-key"
 CORPS = [
@@ -82,6 +84,7 @@ class RouterCase(unittest.TestCase):
             patch.object(dart, "_corp_tried_at", None),
             patch.object(dart, "_corp_lock", asyncio.Lock()),
             patch.object(dart, "_slots", asyncio.Semaphore(6)),
+            patch.object(dart, "_document_slot", asyncio.Semaphore(1)),
         ):
             item.start()
             self.addCleanup(item.stop)
@@ -284,6 +287,34 @@ class DocumentTests(RouterCase):
     def test_text(self):
         self.assertEqual(document_text(self.markup), self.text)
         self.assertEqual(document_text("<P>가</P><SUMMARY>나<P>다</P>"), "가\n나다")
+
+    def test_rows_of_empty_cells_are_quick(self):
+        # On 2026-12-30 such a row in a real annual report froze the whole gateway.
+        row = "<TR>" + "<TD> </TD>" * 500 + "<TD>끝</TD>말</TR>"
+        started = time.monotonic()
+        self.assertTrue(document_text(row * 200).endswith("말"))
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(document_text("<TR><TD>가</TD><TD> </TD><TD></TD></TR>"), "가")
+
+    def test_slow_document_is_stopped_and_the_gateway_keeps_answering(self):
+        self.replies["document.xml"] = zipped(a__xml="<P>가</P>")
+        with tempfile.TemporaryDirectory() as folder:
+            reader = os.path.join(folder, "slow.py")
+            with open(reader, "w") as file:
+                file.write("while True: pass")
+
+            async def work():
+                task = asyncio.create_task(execute_tool("dart_document", {"receiptNo": "20260401000126"}))
+                ticks = 0
+                while not task.done():
+                    await asyncio.sleep(0.01)
+                    ticks += 1
+                self.assertGreater(ticks, 10)
+                await task
+
+            with patch.object(dart, "DOCUMENT_READER", reader), patch.object(dart, "DOCUMENT_SECONDS", 0.5):
+                with self.assertRaisesRegex(RuntimeError, "시간 안에"):
+                    asyncio.run(work())
 
     def test_old_encoding_paging_and_search(self):
         self.replies["document.xml"] = zipped(a__xml=self.markup.encode("cp949"))

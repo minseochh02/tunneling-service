@@ -13,13 +13,13 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import tempfile
 import time
 import unicodedata
 import zipfile
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
-from html import unescape
 from typing import Any
 
 import httpx
@@ -38,6 +38,8 @@ FIRST_YEAR = 2015  # OpenDART has statement and shareholder data from this busin
 CACHE_SECONDS = 30 * 60
 CACHE_ENTRIES = 200
 DOCUMENT_CACHE_ENTRIES = 4
+DOCUMENT_READER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dart_document.py")
+DOCUMENT_SECONDS = 25
 MAX_ZIP_BYTES = 120 * 1024 * 1024
 MAX_DOCUMENT_CHARS = 50_000
 DEFAULT_DOCUMENT_CHARS = 15_000
@@ -187,6 +189,7 @@ STATUS_MESSAGES = {
 }
 
 _slots = asyncio.Semaphore(6)
+_document_slot = asyncio.Semaphore(1)
 _cache: OrderedDict[tuple, tuple[float, dict[str, Any]]] = OrderedDict()
 _documents: OrderedDict[str, str] = OrderedDict()
 
@@ -256,7 +259,7 @@ async def get_zip(path: str, **params: Any) -> bytes | None:
 def _open_zip(content: bytes) -> zipfile.ZipFile:
     archive = zipfile.ZipFile(io.BytesIO(content))
     if sum(info.file_size for info in archive.infolist()) > MAX_ZIP_BYTES:
-        raise DartError("공시 원문이 너무 큽니다. 원문 링크에서 확인하세요.")
+        raise DartError("OpenDART 회사 목록이 너무 큽니다.")
     return archive
 
 
@@ -735,68 +738,28 @@ async def filings(args: dict) -> dict[str, Any]:
 # --- Original documents ----------------------------------------------------------------
 
 
-def _decode(raw: bytes) -> str:
-    for encoding in ("utf-8-sig", "cp949"):
+async def extract_text(content: bytes) -> str:
+    """Read the document in a separate process, so that no document can hold up the gateway."""
+    async with _document_slot:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",
+            DOCUMENT_READER,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
         try:
-            return raw.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("cp949", errors="replace")
-
-
-def document_text(markup: str) -> str:
-    """Readable text: one line per paragraph or table row, cells split by ' | '.
-
-    DART files are often not valid XML, so no parser. One small step at a time, so that
-    a long report does not hold up the tunnels that share this process.
-    """
-    out: list[str] = []
-    # Notes for DART's own system. Left alone when the closing tag is missing, or the rest would vanish.
-    hidden = [tag for tag in ("STYLE", "SCRIPT", "SUMMARY") if f"</{tag}" in markup or f"</{tag.lower()}" in markup]
-    skipping, in_cell = "", False
-    for position, piece in enumerate(markup.split("<")):
-        match = re.match(r"(/?)([A-Za-z][\w:-]*)", piece) if position else None
-        if position and not match and piece[:1] not in ("!", "?"):
-            if not skipping:
-                out.append("<" + piece)  # a real "less than" sign
-            continue
-        closing, tag = (bool(match.group(1)), match.group(2).upper()) if match else (False, "")
-        body = piece.partition(">")[2] if position else piece
-        if skipping:
-            if closing and tag == skipping:
-                skipping = ""
-            else:
-                continue
-        elif tag in hidden and not closing and not piece.partition(">")[0].endswith("/"):
-            skipping = tag
-            continue
-        if tag in ("TD", "TH", "TE", "TU"):
-            in_cell = not closing
-            out.append(" | " if closing else "")
-        elif in_cell and tag in ("P", "BR", "DIV"):
-            out.append(" ")  # a paragraph inside a table cell stays on the row's line
-        elif tag in ("P", "TR", "TITLE", "TABLE", "BR", "DIV", "LI", "PGBRK", "COVER-TITLE", "H1", "H2", "H3"):
-            out.append("\n" if closing or tag in ("TR", "TABLE", "BR", "PGBRK") else "")
-        # The files wrap long paragraphs; only tags end a line.
-        out.append(re.sub(r"\s+", " ", unescape(body)))
-    lines = []
-    for line in "".join(out).split("\n"):
-        line = re.sub(r"(?:\s*\|\s*)+$", "", re.sub(r"[ \u00a0]+", " ", line)).strip()
-        if line:
-            lines.append(line)
-    return "\n".join(lines)
-
-
-def read_document(content: bytes) -> str:
-    parts = []
-    with _open_zip(content) as archive:
-        # The report itself has the shortest name; attached audit reports add a number to it.
-        for name in sorted(archive.namelist(), key=lambda n: (len(n), n)):
-            if name.lower().endswith((".xml", ".html", ".htm")):
-                text = document_text(_decode(archive.read(name)))
-                if text:
-                    parts.append(f"=== {name} ===\n{text}" if len(archive.namelist()) > 1 else text)
-    return "\n\n".join(parts)
+            text, _ = await asyncio.wait_for(process.communicate(content), DOCUMENT_SECONDS)
+        except asyncio.TimeoutError:
+            raise DartError("공시 원문이 너무 커서 시간 안에 읽지 못했습니다. 원문 링크에서 확인하세요.") from None
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+    if process.returncode:
+        raise DartError("공시 원문을 읽지 못했습니다. 원문 링크에서 확인하세요.")
+    return text.decode("utf-8")
 
 
 async def document(args: dict) -> dict[str, Any]:
@@ -806,7 +769,7 @@ async def document(args: dict) -> dict[str, Any]:
     text = _documents.get(receipt)
     if text is None:
         content = await get_zip("document.xml", rcept_no=receipt)
-        text = await asyncio.to_thread(read_document, content) if content else ""
+        text = await extract_text(content) if content else ""
         if text:
             _documents[receipt] = text
             while len(_documents) > DOCUMENT_CACHE_ENTRIES:
@@ -818,7 +781,7 @@ async def document(args: dict) -> dict[str, Any]:
     out["totalChars"] = len(text)
     limit = _int(args.get("maxChars"), DEFAULT_DOCUMENT_CHARS, 500, MAX_DOCUMENT_CHARS)
     offset = _int(args.get("offset"), 0, 0, len(text))
-    find = str(args.get("find") or "").strip()
+    find = str(args.get("find") or "").strip()[:50]
     if not find:
         end = min(len(text), offset + limit)
         out.update(offset=offset, text=text[offset:end])
