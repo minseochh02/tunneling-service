@@ -40,6 +40,15 @@ from visitor_auth_byo_gateway import (
     should_forward_byo_callback_to_desktop,
     visitor_auth_handled_on_gateway,
 )
+from deploy_handover import (
+    HANDOVER_CLOSE_CODE,
+    HANDOVER_CLOSE_REASON,
+    INSTANCE_PATH,
+    instance_info,
+    keep_checks_out_of_access_log,
+    wait_for_tunnel,
+    watch_for_newer_instance,
+)
 from tunnel_offline_response import byo_tunnel_offline_response, tunnel_offline_response
 from supabase_auth_config import update_auth_redirect_allowlist
 from gateway_security import (
@@ -90,7 +99,7 @@ from tunnel_visitor_signaling import (
 load_dotenv()
 
 # Bump when changing WS close logging (grep Render logs for this string to verify deploy).
-TUNNEL_WS_LOG_BUILD = "2026-12-28-visitor-webrtc-reconnect-v1"
+TUNNEL_WS_LOG_BUILD = "2026-12-30-deploy-handover-v1"
 TUNNEL_HEARTBEAT_INTERVAL_SECONDS = max(
     15.0, float(os.getenv("TUNNEL_HEARTBEAT_INTERVAL_SECONDS", "45"))
 )
@@ -170,6 +179,29 @@ app = FastAPI()
 @app.on_event("startup")
 async def _tunnel_ws_logging_startup() -> None:
     _emit_tunnel_ws("tunnel_ws_build=%s", TUNNEL_WS_LOG_BUILD)
+
+
+_deploy_watch_task: asyncio.Task | None = None
+
+
+@app.on_event("startup")
+async def _deploy_handover_startup() -> None:
+    global _deploy_watch_task
+    keep_checks_out_of_access_log()
+    _deploy_watch_task = asyncio.create_task(
+        watch_for_newer_instance(_hand_over_tunnels, _emit_tunnel_ws)
+    )
+
+
+@app.on_event("shutdown")
+async def _deploy_handover_shutdown() -> None:
+    if _deploy_watch_task:
+        _deploy_watch_task.cancel()
+
+
+@app.get(INSTANCE_PATH)
+async def tunnel_instance() -> JSONResponse:
+    return JSONResponse(content=instance_info(), headers={"Cache-Control": "no-store"})
 
 
 # After your app is created, include the router
@@ -726,8 +758,25 @@ def _forget_tunnel_session(websocket: WebSocket) -> None:
     tunnel_takeover.pop(id(websocket), None)
 
 
+# Set once a newer deploy answers the public address. This instance then takes no tunnels.
+_handed_over = False
+
+
+def _hand_over_tunnels() -> None:
+    global _handed_over
+    _handed_over = True
+    for event in list(tunnel_takeover.values()):
+        event.set()
+
+
+def _replaced_close_frame() -> tuple[int, str]:
+    if _handed_over:
+        return HANDOVER_CLOSE_CODE, HANDOVER_CLOSE_REASON
+    return 1000, "replaced_by_new_session"
+
+
 def _session_replaced(tunnel_id: str, websocket: WebSocket, takeover: asyncio.Event) -> bool:
-    return takeover.is_set() or active_tunnels.get(tunnel_id) is not websocket
+    return _handed_over or takeover.is_set() or active_tunnels.get(tunnel_id) is not websocket
 
 
 async def _receive_until_takeover(
@@ -1426,14 +1475,14 @@ async def route_custom_domain_request(path: str, request: Request):
     if gateway_path:
         if should_forward_byo_callback_to_desktop(gateway_path, request):
             log_visitor_callback_path_only("/visitor-auth/callback", tunnel_id, request.method)
-            if tunnel_id not in active_tunnels:
+            if not await wait_for_tunnel(tunnel_id, active_tunnels):
                 return byo_tunnel_offline_response(request)
             return await _handle_tunnel_request(tunnel_id, gateway_path, request)
         if visitor_auth_handled_on_gateway(gateway_path, request):
             print(f"🔐 Visitor auth (custom domain {host}): {request.method} /{gateway_path} → tunnel {tunnel_id}")
             return await handle_visitor_auth_http(tunnel_id, gateway_path, request, supabase)
 
-    if tunnel_id not in active_tunnels:
+    if not await wait_for_tunnel(tunnel_id, active_tunnels):
         print(f"❌ Custom domain '{host}' resolved to tunnel '{tunnel_id}', but it is not in active_tunnels. Active tunnels: {list(active_tunnels.keys())}")
         return tunnel_offline_response(request, tunnel_id=tunnel_id, host=host)
 
@@ -2810,6 +2859,13 @@ async def tunnel_connect(websocket: WebSocket, name: str = None, device_id: str 
         (device_id or "").strip() or "-",
     )
 
+    if _handed_over:
+        # Accepted first, so EGDesk sees a restart and retries at once instead of backing off.
+        await _ws_close(
+            websocket, code=HANDOVER_CLOSE_CODE, reason=HANDOVER_CLOSE_REASON, log_label=name
+        )
+        return
+
     # Validate and sanitize server name as tunnel identifier
     safe_name = sanitize_tunnel_identifier(name)
     if not safe_name:
@@ -3116,10 +3172,12 @@ async def tunnel_connect(websocket: WebSocket, name: str = None, device_id: str 
         while True:
             if _session_replaced(tunnel_id, websocket, takeover):
                 print(f"🔌 Tunnel {tunnel_id} replaced — closing this socket")
-                _remember_ws_close(1000, "replaced_by_new_session", initiator="server", phase="replaced")
+                close_code, close_reason = _replaced_close_frame()
+                _remember_ws_close(close_code, close_reason, initiator="server", phase="replaced")
                 await _ws_close(
                     websocket,
-                    reason="replaced_by_new_session",
+                    code=close_code,
+                    reason=close_reason,
                     log_label=tunnel_id,
                 )
                 break
@@ -3130,10 +3188,12 @@ async def tunnel_connect(websocket: WebSocket, name: str = None, device_id: str 
                 continue
             if receive_status == "replaced" or _session_replaced(tunnel_id, websocket, takeover):
                 print(f"🔌 Tunnel {tunnel_id} replaced — closing this socket")
-                _remember_ws_close(1000, "replaced_by_new_session", initiator="server", phase="replaced")
+                close_code, close_reason = _replaced_close_frame()
+                _remember_ws_close(close_code, close_reason, initiator="server", phase="replaced")
                 await _ws_close(
                     websocket,
-                    reason="replaced_by_new_session",
+                    code=close_code,
+                    reason=close_reason,
                     log_label=tunnel_id,
                 )
                 break
@@ -4053,7 +4113,7 @@ async def _handle_tunnel_request(
     # ============================================
     if should_forward_byo_callback_to_desktop(path, request):
         log_visitor_callback_path_only("/visitor-auth/callback", tunnel_id, request.method)
-        if tunnel_id not in active_tunnels:
+        if not await wait_for_tunnel(tunnel_id, active_tunnels):
             return byo_tunnel_offline_response(request)
         # Fall through to WebSocket forward (do not call handle_visitor_auth_http).
     elif visitor_auth_handled_on_gateway(path, request):
@@ -4264,7 +4324,7 @@ async def _handle_tunnel_request(
         return await handle_smpp_http(request.method, path[len("smpp/"):], body)
 
     # Check if tunnel exists locally
-    if tunnel_id not in active_tunnels:
+    if not await wait_for_tunnel(tunnel_id, active_tunnels):
         print(f"❌ Tunnel '{tunnel_id}' not found locally. Active local tunnels: {list(active_tunnels.keys())}")
         host = normalize_host(request.headers.get("host"))
         return tunnel_offline_response(
