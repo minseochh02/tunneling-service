@@ -4,6 +4,8 @@ import unittest
 from datetime import date, timedelta
 from unittest.mock import patch
 
+import httpx
+
 import bidnotice_router
 import koneps_router
 from bidnotice_router import lookup_notices, parse_page, parse_ymd, search_notices
@@ -59,6 +61,52 @@ class BidNoticeReplyTests(unittest.TestCase):
             }
         }
         self.assertEqual(parse_page(reply, "goods")["items"][0]["title"], "공고")
+
+
+class BidNoticeAddressTests(unittest.IsolatedAsyncioTestCase):
+    OP = "getBidPblancListInfoServcPPSSrch"
+    NEW = f"/1230000/ad/BidPublicInfoService02/{OP}02"
+    OLD = f"/1230000/ad/BidPublicInfoService/{OP}"
+
+    def use(self, refused):
+        self.paths = []
+
+        def answer(request):
+            self.paths.append(request.url.path)
+            if request.url.path in refused:
+                return httpx.Response(403, text="SERVICE_KEY_IS_NOT_REGISTERED_ERROR")
+            row = {"bidNtceNo": "R26", "bidNtceNm": "공고"}
+            body = {"items": [row], "numOfRows": 10, "totalCount": 1}
+            return httpx.Response(200, json={"response": {"header": {"resultCode": "00"}, "body": body}})
+
+        real_client = httpx.AsyncClient
+        transport = httpx.MockTransport(answer)
+        for patcher in (
+            patch.object(bidnotice_router.httpx, "AsyncClient", lambda **kw: real_client(transport=transport, **kw)),
+            patch.object(bidnotice_router, "_service_key", lambda: "test"),
+            patch.object(bidnotice_router, "_use_old_until", 0.0),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def search(self):
+        return await bidnotice_router.bidnotice_get(self.OP, {}, "service")
+
+    async def test_new_address_is_used(self):
+        self.use(refused=())
+        self.assertEqual((await self.search())["items"][0]["noticeNo"], "R26")
+        self.assertEqual(self.paths, [self.NEW])
+
+    async def test_old_address_answers_while_the_new_one_refuses_the_key(self):
+        self.use(refused=(self.NEW,))
+        for _ in range(2):
+            self.assertEqual((await self.search())["items"][0]["noticeNo"], "R26")
+        self.assertEqual(self.paths, [self.NEW, self.OLD, self.OLD])
+
+    async def test_both_refused_says_what_to_request(self):
+        self.use(refused=(self.NEW, self.OLD))
+        with self.assertRaisesRegex(RuntimeError, "변경신청"):
+            await self.search()
 
 
 class FakeBidApi:

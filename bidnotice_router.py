@@ -4,7 +4,7 @@
 DATA_GO_KR_API_KEY lives here. Never on EGDesk desktop or customer apps.
 Apply for dataset 15129394 on the same data.go.kr account key.
 Docs: https://www.data.go.kr/data/15129394/openapi.do
-Spec: 조달청_OpenAPI참고자료_나라장터_입찰공고정보서비스_1.2
+Spec: 조달청_OpenAPI참고자료_나라장터_입찰공고정보서비스_1.3
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import asyncio
 import json
 import os
 import re
+import time
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -25,7 +26,17 @@ from fastapi.responses import JSONResponse
 from g2b_windows import api_slots, fetch_newest, reply_header
 from gateway_security import egdesk_api_key_is_registered, safe_xml_fromstring
 
-BIDNOTICE_BASE = "https://apis.data.go.kr/1230000/ad/BidPublicInfoService"
+BIDNOTICE_BASE = "https://apis.data.go.kr/1230000/ad/BidPublicInfoService02"
+# 조달청 stops this address about 2027-02-01 (90 days after its 2026-11-03 notice).
+# Used only while our key has no access to the new one. Delete it after that date.
+OLD_BIDNOTICE_BASE = "https://apis.data.go.kr/1230000/ad/BidPublicInfoService"
+OLD_ADDRESS_SECONDS = 10 * 60
+NO_ACCESS_MARKS = (
+    "NO_OPENAPI_SERVICE",
+    "SERVICE_KEY_IS_NOT_REGISTERED",
+    "SERVICE_ACCESS_DENIED",
+    "PERMISSION_DENIED",
+)
 BIDNOTICE_APPLY_URL = "https://www.data.go.kr/data/15129394/openapi.do"
 MAX_ROWS = 100
 MAX_RANGE_DAYS = 31
@@ -154,6 +165,9 @@ BIDNOTICE_TOOLS = [
         },
     },
 ]
+
+# Until this time, skip the new address because it just refused our key.
+_use_old_until = 0.0
 
 bidnotice_router = APIRouter(prefix="/bidnotice", tags=["BidNotice"])
 
@@ -432,6 +446,30 @@ def parse_page(data: dict[str, Any], category: str) -> dict[str, Any]:
     }
 
 
+def _no_access(resp: httpx.Response) -> bool:
+    return resp.status_code in {401, 403} or any(mark in resp.text for mark in NO_ACCESS_MARKS)
+
+
+async def _request(op: str, params: dict[str, Any]) -> httpx.Response:
+    """Ask the new address. While it refuses our key, ask the old one."""
+    global _use_old_until
+    async with api_slots, httpx.AsyncClient(timeout=30.0) as client:
+        refused = None
+        if time.monotonic() >= _use_old_until:
+            resp = await client.get(f"{BIDNOTICE_BASE}/{op}02", params=params)
+            if not _no_access(resp):
+                return resp
+            refused = resp
+        old = await client.get(f"{OLD_BIDNOTICE_BASE}/{op}", params=params)
+        if _no_access(old):
+            _use_old_until = 0.0
+            return refused or old
+        if refused is not None:
+            _use_old_until = time.monotonic() + OLD_ADDRESS_SECONDS
+            print("⚠️ BidNotice: no access to BidPublicInfoService02, using the old address")
+        return old
+
+
 async def bidnotice_get(op: str, extra: dict[str, Any], category: str) -> dict[str, Any]:
     key = _service_key()
     if not key:
@@ -448,10 +486,13 @@ async def bidnotice_get(op: str, extra: dict[str, Any], category: str) -> dict[s
             continue
         if value not in (None, ""):
             params[name] = value
-    url = f"{BIDNOTICE_BASE}/{op}"
-    async with api_slots, httpx.AsyncClient(timeout=30.0) as client:
-        resp = await client.get(url, params=params)
+    resp = await _request(op, params)
     text = resp.text
+    if _no_access(resp):
+        raise RuntimeError(
+            "나라장터 입찰공고(15129394) 새 주소 BidPublicInfoService02에 대한 권한이 없습니다. "
+            f"data.go.kr 마이페이지에서 변경신청을 하세요: {BIDNOTICE_APPLY_URL}"
+        )
     if resp.status_code >= 400:
         raise RuntimeError(f"apis.data.go.kr HTTP {resp.status_code}: {text[:200]}")
     try:
