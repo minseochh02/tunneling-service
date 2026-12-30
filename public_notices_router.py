@@ -28,7 +28,10 @@ from kstartup_router import _service_key, mcp_err, mcp_ok
 
 API_ROOT = "https://apis.data.go.kr/"
 KST = timezone(timedelta(hours=9))
-TIMEOUT = 45.0
+# EGDesk gives up after 60 seconds, but some agencies need longer (국고보조금 title searches take 17 seconds to over 45).
+# The search answers within ANSWER_SECONDS; a slow request goes on, and its reply is saved for the next try.
+ANSWER_SECONDS = 50.0
+TIMEOUT = httpx.Timeout(240.0, connect=10.0)
 MAX_ROWS = 100
 MAX_DAYS = 92
 G2B_MAX_DAYS = 31
@@ -875,27 +878,65 @@ def parse_reply(source: Source, status: int, text: str) -> dict[str, Any]:
 _cache: OrderedDict[tuple, tuple[float, dict[str, Any]]] = OrderedDict()
 
 
-async def call_api(source: Source, path: str, params: dict[str, Any]) -> dict[str, Any]:
-    cache_key = (source.base, path, *sorted((name, str(value)) for name, value in params.items()))
-    hit = _cache.get(cache_key)
-    if hit and time.monotonic() - hit[0] < CACHE_SECONDS:
-        return hit[1]
+_pending: dict[tuple, asyncio.Task] = {}
+# One slow agency must not hold up the others.
+_agency_slots: dict[str, asyncio.Semaphore] = {}
 
+
+def _slots(source: Source) -> asyncio.Semaphore:
+    if source.agency == "조달청":
+        return api_slots
+    return _agency_slots.setdefault(source.agency, asyncio.Semaphore(6))
+
+
+async def _request(source: Source, path: str, params: dict[str, Any], cache_key: tuple) -> dict[str, Any]:
     key = _service_key()
     if not key:
         raise RuntimeError("DATA_GO_KR_API_KEY is not set on tunneling-service.")
-    try:
-        async with api_slots, httpx.AsyncClient(follow_redirects=False, timeout=TIMEOUT) as client:
-            response = await client.get(f"{API_ROOT}{source.base}/{path}", params={source.key_param: key, **params})
-    except httpx.HTTPError as exc:
-        # The exception text can hold the address, and the address holds the key.
-        raise RuntimeError(f"{source.label} API가 응답하지 않습니다 ({type(exc).__name__}).") from None
+    async with _slots(source), httpx.AsyncClient(follow_redirects=False, timeout=TIMEOUT) as client:
+        for last_try in (False, True):
+            try:
+                response = await client.get(f"{API_ROOT}{source.base}/{path}", params={source.key_param: key, **params})
+                break
+            except httpx.HTTPError as exc:
+                if isinstance(exc, httpx.ConnectTimeout) and not last_try:
+                    continue  # it never arrived, so it does not count toward the daily limit
+                # The exception text can hold the address, and the address holds the key.
+                raise RuntimeError(f"{source.label} API가 응답하지 않습니다 ({type(exc).__name__}).") from None
     reply = parse_reply(source, response.status_code, response.text)
     _cache[cache_key] = (time.monotonic(), reply)
     _cache.move_to_end(cache_key)
     while len(_cache) > CACHE_ENTRIES:
         _cache.popitem(last=False)
     return reply
+
+
+async def call_api(source: Source, path: str, params: dict[str, Any]) -> dict[str, Any]:
+    cache_key = (source.base, path, *sorted((name, str(value)) for name, value in params.items()))
+    hit = _cache.get(cache_key)
+    if hit and time.monotonic() - hit[0] < CACHE_SECONDS:
+        return hit[1]
+    task = _pending.get(cache_key)
+    if not task:
+        task = _pending[cache_key] = asyncio.create_task(_request(source, path, params, cache_key))
+
+        def finished(done: asyncio.Task) -> None:
+            _pending.pop(cache_key, None)
+            if not done.cancelled():
+                done.exception()  # nobody may be waiting any more
+
+        task.add_done_callback(finished)
+    return await asyncio.shield(task)  # the request goes on when the search stops waiting
+
+
+async def _in_time(source: Source, work: Any) -> Any:
+    try:
+        return await asyncio.wait_for(work, ANSWER_SECONDS)
+    except asyncio.TimeoutError:
+        raise RuntimeError(
+            f"{source.label} API가 느려 아직 답을 기다리는 중입니다. "
+            "1~2분 뒤 같은 검색을 그대로 한 번 더 하면 저장된 답을 받을 수 있습니다."
+        ) from None
 
 
 # ---------------------------------------------------------------- one record
@@ -1194,7 +1235,7 @@ async def search(group: str, args: dict) -> dict[str, Any]:
 
     now = datetime.now(KST)
     replies = await asyncio.gather(
-        *(_search_one(source_id, key, args, now) for key in categories), return_exceptions=True
+        *(_in_time(source, _search_one(source_id, key, args, now)) for key in categories), return_exceptions=True
     )
     errors = [reply for reply in replies if isinstance(reply, BaseException)]
     if len(errors) == len(replies):
@@ -1249,7 +1290,7 @@ async def get_detail(args: dict) -> dict[str, Any]:
     missing = [key for key in op.detail_keys if not str(ref.get(key) or "").strip()]
     if missing:
         raise RuntimeError(f"ref에 {', '.join(missing)} 값이 없습니다. 검색 결과의 ref를 그대로 넣으세요.")
-    reply = await call_api(source, op.detail, {key: str(ref[key]).strip() for key in op.detail_keys})
+    reply = await _in_time(source, call_api(source, op.detail, {key: str(ref[key]).strip() for key in op.detail_keys}))
     fields = [
         {"name": name, "label": DETAIL_LABELS.get(name, name), "value": str(value)}
         for row in reply["items"][:1]

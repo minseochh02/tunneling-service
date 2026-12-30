@@ -1,5 +1,6 @@
 """Unit tests for the public notices router. No network: httpx is replaced by canned replies."""
 
+import asyncio
 import json
 import os
 import unittest
@@ -104,10 +105,14 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         self.requests = []
         self.answer = lambda path, params: d2b_xml()
         notices._cache.clear()
+        notices._pending.clear()
+        notices._agency_slots.clear()
 
         async def get(_client, url, params=None):
             self.requests.append((url.removeprefix(notices.API_ROOT), dict(params)))
             reply = self.answer(url.rsplit("/", 1)[-1], params)
+            if asyncio.iscoroutine(reply):
+                reply = await reply
             if isinstance(reply, Exception):
                 raise reply
             return httpx.Response(200, text=reply)
@@ -142,6 +147,33 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
             await execute_tool("notices_defense", {"source": "d2b-bids"})
         self.assertNotIn(KEY, str(caught.exception))
         self.assertIn("ConnectError", str(caught.exception))
+
+    async def test_slow_reply_is_kept_for_the_next_try(self):
+        async def slow():
+            await asyncio.sleep(0.1)
+            return d2b_xml({"title": "느린 공고"})
+
+        self.answer = lambda *_: slow()
+        args = {"source": "mss-calls"}
+        with patch.object(notices, "ANSWER_SECONDS", 0.02):
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "아직 답을 기다리는 중"):
+                    await execute_tool("notices_grants", args)
+            await asyncio.sleep(0.15)
+            result = await execute_tool("notices_grants", args)
+        self.assertEqual([item["title"] for item in result["items"]], ["느린 공고"])
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(notices._pending, {})
+
+    async def test_failed_connection_is_tried_once_more(self):
+        replies = [httpx.ConnectTimeout("x"), d2b_xml({"title": "공고"})]
+        self.answer = lambda *_: replies.pop(0)
+        result = await execute_tool("notices_grants", {"source": "mss-calls"})
+        self.assertEqual(result["count"], 1)
+        self.answer = lambda *_: httpx.ReadTimeout("x")
+        with self.assertRaisesRegex(RuntimeError, "ReadTimeout"):
+            await execute_tool("notices_grants", {"source": "mss-calls", "display": 3, "endDate": "20261201"})
+        self.assertEqual(len(self.requests), 3)
 
     async def test_same_question_is_answered_from_memory(self):
         args = {"source": "d2b-contracts", "category": "domestic", "startDate": "20261201", "endDate": "20261210"}
