@@ -31,6 +31,7 @@ from bidnotice_router import bidnotice_router, handle_bidnotice_http
 from smpp_router import smpp_router, handle_smpp_http
 from kstartup_router import kstartup_router, handle_kstartup_http
 from public_notices_router import notices_router, handle_notices_http
+from dart_router import dart_router, handle_dart_http
 from unipass_router import unipass_router
 from fedex_router import fedex_router
 from fedex_ship_router import fedex_ship_router
@@ -215,6 +216,7 @@ app.include_router(bidnotice_router)
 app.include_router(smpp_router)
 app.include_router(kstartup_router)
 app.include_router(notices_router)
+app.include_router(dart_router)
 app.include_router(unipass_router)
 app.include_router(fedex_router)
 app.include_router(fedex_ship_router)
@@ -1671,6 +1673,11 @@ async def root(request: Request):
             "tools": "/notices/tools",
             "call": "/notices/tools/call",
             "tunnel": "/t/{tunnelId}/notices/tools/call",
+        },
+        "dart": {
+            "tools": "/dart/tools",
+            "call": "/dart/tools/call",
+            "tunnel": "/t/{tunnelId}/dart/tools/call",
         },
         "smpp": {
             "tools": "/smpp/tools",
@@ -4304,6 +4311,26 @@ async def _handle_tunnel_request(
         return await handle_notices_http(request.method, path[len("notices/"):], body)
 
     # ============================================
+    # DART (금융감독원 전자공시) — handled on this gateway. OPENDART_API_KEY lives on Render only.
+    # ============================================
+    if path == "dart/tools" or path.startswith("dart/tools/"):
+        authorized, auth_err = verify_tunnel_public_data_api_key(
+            supabase, tunnel_id, request.headers.get("X-Api-Key"), service_label="DART"
+        )
+        if not authorized:
+            return JSONResponse(status_code=auth_err["status_code"], content=auth_err["content"])
+
+        body = None
+        if request.method == "POST":
+            try:
+                raw = await request.body()
+                body = json.loads(raw.decode() or "{}") if raw else {}
+            except Exception:
+                body = {}
+        print(f"📈 DART gateway: {request.method} /{path} for tunnel {tunnel_id}")
+        return await handle_dart_http(request.method, path[len("dart/"):], body)
+
+    # ============================================
     # SMPP (기술개발제품 인증현황) — handled on this gateway. Dataset 3033913.
     # ============================================
     if path == "smpp/tools" or path.startswith("smpp/tools/"):
@@ -4359,6 +4386,8 @@ async def _handle_tunnel_request(
         "kstartup/tools/call",
         "notices/tools",
         "notices/tools/call",
+        "dart/tools",
+        "dart/tools/call",
         "smpp/tools",
         "smpp/tools/call",
     }
