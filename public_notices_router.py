@@ -1,8 +1,8 @@
 """
 Public bid, plan, contract and grant notices from many agencies — executed on the tunnel gateway.
 
-DATA_GO_KR_API_KEY lives here, never on EGDesk desktop or customer apps. Every source below is a
-data.go.kr dataset approved on that key, described as data in SOURCES and read by one shared fetcher.
+DATA_GO_KR_API_KEY and SMES24_API_TOKEN live here, never on EGDesk desktop or customer apps. Every source
+below except 중소벤처24 is a data.go.kr dataset approved on the first key, described as data in SOURCES and read by one shared fetcher.
 Field and parameter names come from https://www.data.go.kr/data/<dataset>/openapi.do?format=md
 """
 
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import time
 from collections import OrderedDict
@@ -86,8 +87,8 @@ class Source:
     agency: str
     kind: str
     dataset: int
-    daily_calls: int
-    base: str
+    daily_calls: int | None  # None when the agency does not publish it
+    base: str  # under API_ROOT, or a full address
     dates: Dates
     ops: dict[str, Op]
     params: dict[str, str] = field(default_factory=dict)
@@ -95,6 +96,10 @@ class Source:
     page_param: str = "pageNo"
     rows_param: str = "numOfRows"
     max_rows: int = MAX_ROWS
+    paged: bool = True  # False when one reply holds the whole period
+    key_env: str = ""  # when the key is not the data.go.kr one
+    page_url: str = ""  # when it is not the data.go.kr page
+    text_limit: int = 0  # cuts long texts, which stay whole under includeRaw
 
 
 D2B_BID = {
@@ -653,6 +658,38 @@ SOURCES: dict[str, Source] = {
             )
         },
     ),
+    # The token comes from the agency itself: portal.smes.go.kr > 고객지원 > 데이터 개방 > 인증키 신청.
+    "smes24-calls": Source(
+        "grants", "중소벤처24 통합 공고", "중소기업기술정보진흥원", "grant", 15113191, None,
+        "https://portal.smes.go.kr/ione-gw/api/pblanc",
+        Dates("ymd", "strDt", "endDt", (30, 0), "조회일"),
+        {
+            "": Op(
+                "list",
+                {
+                    "title": ("pblancNm", "detailBsnsNm"),
+                    "number": "pblancSeq",
+                    "agency": "sportInsttNm",
+                    "department": "refrncDept",
+                    "system": "cntcInsttNm",
+                    "posted": "creatDt",
+                    "start": "pblancBgnDt",
+                    "deadline": "pblancEndDt",
+                    "type": ("sportType", "bizType"),
+                    "region": "areaNm",
+                    "companySize": "cmpScale",
+                    "companyAge": "ablbiz",
+                    "target": "sportTrget",
+                    "summary": ("policyCnts", "sportCnts"),
+                    "contact": "refrncTel",
+                    "url": ("pblancDtlUrl", "reqstLinkInfo"),
+                },
+            )
+        },
+        {"html": "no"}, key_param="token", paged=False, key_env="SMES24_API_TOKEN",
+        page_url="https://portal.smes.go.kr/home/cs/opndata/UI_USR_L_210/supportBusinessInfoApi",
+        text_limit=400,
+    ),
 }
 
 # Readable names for the D2B detail answers.
@@ -700,7 +737,8 @@ GROUPS = {
     ),
     "grants": (
         "notices_grants",
-        "부처·기관 지원사업 공모: 과학기술정보통신부(R&D·AI), 국고보조금, 중소벤처기업부, 유통원, 남부발전. "
+        "부처·기관 지원사업 공모: 과학기술정보통신부(R&D·AI), 국고보조금, 중소벤처기업부, 유통원, 남부발전, "
+        "중소벤처24(SMTECH·IRIS 등 여러 기관 공고 통합). "
         "기업마당은 bizinfo_*, 창업은 kstartup_*를 쓰세요.",
     ),
 }
@@ -816,18 +854,22 @@ def _rows(data: Any) -> list[dict[str, Any]]:
             rows += [row for row in (value if isinstance(value, list) else [value]) if isinstance(row, dict)]
         elif nested := _rows(value):
             rows += nested
-        elif _norm_key(key) == "items" and isinstance(value, list):
+        elif _norm_key(key) in ("items", "data") and isinstance(value, list):
             rows += [row for row in value if isinstance(row, dict)]
     return rows
 
 
 def _limit_error(source: Source) -> RuntimeError:
+    if source.daily_calls is None:
+        return RuntimeError(f"{source.label}: 호출 한도를 넘었습니다. 나중에 다시 시도하세요.")
     return RuntimeError(
         f"{source.label}: 오늘 호출 한도({source.daily_calls:,}회)를 모두 썼습니다. 내일 다시 시도하세요."
     )
 
 
 def _access_error(source: Source) -> RuntimeError:
+    if source.key_env:
+        return RuntimeError(f"{source.label}: 기관이 인증키를 거부했습니다. 인증키 확인: {source.page_url}")
     return RuntimeError(
         f"{source.label}: data.go.kr가 인증키를 거부했습니다. 승인 직후에는 최대 하루가 걸릴 수 있습니다. "
         f"활용신청 확인: https://www.data.go.kr/data/{source.dataset}/openapi.do"
@@ -862,7 +904,7 @@ def parse_reply(source: Source, status: int, text: str) -> dict[str, Any]:
         raise RuntimeError(f"{source.label} API가 읽을 수 없는 응답을 보냈습니다.")
 
     rows = _rows(data)
-    code, message = _find(data, "resultcode"), _find(data, "resultmsg")
+    code, message = _find(data, "resultcode", "resultcd"), _find(data, "resultmsg")
     no_data = code in ("03", "3", "INFO-200") or "NODATA" in re.sub(r"[\s_]", "", message.upper())
     fine = not code or not code.strip("0") or re.search(r"NORMAL|SUCCESS|^OK$|정상|성공", message, re.I)
     if not rows and not no_data and not fine:
@@ -890,13 +932,14 @@ def _slots(source: Source) -> asyncio.Semaphore:
 
 
 async def _request(source: Source, path: str, params: dict[str, Any], cache_key: tuple) -> dict[str, Any]:
-    key = _service_key()
+    key = (os.getenv(source.key_env) or "").strip() if source.key_env else _service_key()
     if not key:
-        raise RuntimeError("DATA_GO_KR_API_KEY is not set on tunneling-service.")
+        raise RuntimeError(f"{source.label}: {source.key_env or 'DATA_GO_KR_API_KEY'} is not set on tunneling-service.")
+    root = "" if source.base.startswith("https://") else API_ROOT
     async with _slots(source), httpx.AsyncClient(follow_redirects=False, timeout=TIMEOUT) as client:
         for last_try in (False, True):
             try:
-                response = await client.get(f"{API_ROOT}{source.base}/{path}", params={source.key_param: key, **params})
+                response = await client.get(f"{root}{source.base}/{path}", params={source.key_param: key, **params})
                 break
             except httpx.HTTPError as exc:
                 if isinstance(exc, httpx.ConnectTimeout) and not last_try:
@@ -1010,6 +1053,8 @@ def normalize(source_id: str, category: str, row: dict[str, Any], now: datetime)
             value = _amount(value)
         elif name == "url":
             value = _url(value)
+        elif source.text_limit and len(value) > source.text_limit:
+            value = value[: source.text_limit].rstrip() + "…"
         if value not in ("", None):
             item[name] = value
     if "orderYear" in item:
@@ -1175,6 +1220,12 @@ async def _search_one(source_id: str, category: str, args: dict, now: datetime) 
     async def fetch(query: dict[str, Any]) -> dict[str, Any]:
         return await call_api(source, op.path, {**params, **query})
 
+    async def fetch_page(query: dict[str, Any]) -> dict[str, Any]:
+        if source.paged:
+            return await fetch(query)
+        paging = (source.page_param, source.rows_param)
+        return await fetch({name: value for name, value in query.items() if name not in paging})
+
     if rule.kind == "g2b":
         async def fetch_g2b(more: dict[str, str]) -> tuple[int, list[dict[str, Any]]]:
             return await fetch_newest(
@@ -1189,7 +1240,7 @@ async def _search_one(source_id: str, category: str, args: dict, now: datetime) 
         # As many rows as one call gives: the calls are what is limited.
         lists = await asyncio.gather(
             *(
-                _fetch_list(fetch, query, source.page_param, source.rows_param, source.max_rows, op, skip, size)
+                _fetch_list(fetch_page, query, source.page_param, source.rows_param, source.max_rows, op, skip, size)
                 for query in queries
             )
         )
@@ -1312,7 +1363,7 @@ def list_sources() -> dict[str, Any]:
                 "categories": [name for name in source.ops if name],
                 "dateBasis": source.dates.basis,
                 "dailyCallsPerFunction": source.daily_calls,
-                "page": f"https://www.data.go.kr/data/{source.dataset}/openapi.do",
+                "page": source.page_url or f"https://www.data.go.kr/data/{source.dataset}/openapi.do",
             }
             for key, source in SOURCES.items()
         ]

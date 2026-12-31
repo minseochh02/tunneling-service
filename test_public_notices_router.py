@@ -117,7 +117,7 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
                 raise reply
             return httpx.Response(200, text=reply)
 
-        for patcher in (patch.object(httpx.AsyncClient, "get", get), patch.dict(os.environ, {"DATA_GO_KR_API_KEY": KEY})):
+        for patcher in (patch.object(httpx.AsyncClient, "get", get), patch.dict(os.environ, {"DATA_GO_KR_API_KEY": KEY, "SMES24_API_TOKEN": "smes-token"})):
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -127,7 +127,34 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
                 tool = notices.GROUPS[source.group][0]
                 result = await execute_tool(tool, {"source": name, "noticeNo": "R26", "title": "x", "agency": "y"})
                 self.assertEqual((result["items"], result["errors"]), ([], []))
-        self.assertTrue(all(params.get("serviceKey") == KEY or params.get("ServiceKey") == KEY for _, params in self.requests))
+        for url, params in self.requests:
+            key = params.get("serviceKey") or params.get("ServiceKey") or params.get("token")
+            self.assertEqual(key, "smes-token" if "smes.go.kr" in url else KEY)
+
+    async def test_smes24_gives_the_whole_period_in_one_reply(self):
+        rows = [
+            {"pblancNm": f"공고 {n}", "creatDt": f"2026-12-{n:02} 09:00:00", "sportInsttNm": "기관", "policyCnts": "가" * 900}
+            for n in range(1, 31)
+        ]
+        self.answer = lambda *_: json.dumps({"resultCd": "0", "data": rows, "resultMsg": "정상적으로 조회되었습니다."})
+        args = {"source": "smes24-calls", "startDate": "20261201", "endDate": "20261230", "display": 2}
+        first = await execute_tool("notices_grants", args)
+        second = await execute_tool("notices_grants", {**args, "page": 2})
+        titles = [item["title"] for item in first["items"] + second["items"]]
+        self.assertEqual(titles, ["공고 30", "공고 29", "공고 28", "공고 27"])
+        self.assertEqual((first["total"], first["items"][0]["agency"]), (30, "기관"))
+        self.assertEqual(len(first["items"][0]["summary"]), 401)
+        url = "https://portal.smes.go.kr/ione-gw/api/pblanc/list"
+        params = {"token": "smes-token", "html": "no", "strDt": "20261201", "endDt": "20261230"}
+        self.assertEqual(self.requests, [(url, params)])
+
+    async def test_smes24_refusals_are_explained(self):
+        for code, message in (("9", "인증키 오류. 허용되지 않은 인증키입니다."), ("14", "허용되지 않은 IP 접근입니다.")):
+            self.answer = lambda *_: json.dumps({"resultCd": code, "data": [], "resultMsg": message})
+            with self.subTest(code), self.assertRaisesRegex(RuntimeError, message):
+                await execute_tool("notices_grants", {"source": "smes24-calls"})
+        with patch.dict(os.environ, {"SMES24_API_TOKEN": ""}), self.assertRaisesRegex(RuntimeError, "SMES24_API_TOKEN is not set"):
+            await execute_tool("notices_grants", {"source": "smes24-calls"})
 
     async def test_all_categories_are_merged_and_one_failure_is_reported(self):
         def answer(path, _params):
