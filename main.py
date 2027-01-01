@@ -51,6 +51,13 @@ from deploy_handover import (
     watch_for_newer_instance,
 )
 from tunnel_offline_response import byo_tunnel_offline_response, tunnel_offline_response
+from hosting_access import (
+    forget_hosting_state,
+    hosting_blocked_state,
+    hosting_payment_required_response,
+    is_hosted_site_path,
+    site_paused_response,
+)
 from supabase_auth_config import update_auth_redirect_allowlist
 from gateway_security import (
     constant_time_equals,
@@ -1488,6 +1495,9 @@ async def route_custom_domain_request(path: str, request: Request):
         print(f"❌ Custom domain '{host}' resolved to tunnel '{tunnel_id}', but it is not in active_tunnels. Active tunnels: {list(active_tunnels.keys())}")
         return tunnel_offline_response(request, tunnel_id=tunnel_id, host=host)
 
+    if await hosting_blocked_state(supabase, tunnel_id, served=True):
+        return site_paused_response(request)
+
     # Refresh per-project access flags from DB for custom domain requests
     # (in-memory flags may be stale if access mode changed after tunnel connected)
     domain_project_map: dict = {}
@@ -1782,6 +1792,12 @@ async def register_custom_domains(request: Request):
         device_ok, device_err = _verify_row_owner_device(server_data, body_device)
         if not device_ok:
             return JSONResponse(status_code=403, content={"error": device_err or "Forbidden"})
+
+        # Asked for right after paying, so don't answer from before the payment.
+        forget_hosting_state(server_key)
+        blocked = await hosting_blocked_state(supabase, server_key, served=False)
+        if blocked:
+            return hosting_payment_required_response(blocked)
 
         body_label = str(body.get("device_label") or "").strip() or None
         domain_results = []
@@ -4051,6 +4067,10 @@ async def tunnel_request(tunnel_id: str, path: str, request: Request):
     query string. Direct /t/{tunnel_id}/... links have no custom-domain context, so
     project resolution falls back to path-extraction inside _handle_tunnel_request.
     """
+    if is_hosted_site_path(path) and await hosting_blocked_state(
+        supabase, tunnel_id, served=tunnel_id in active_tunnels
+    ):
+        return site_paused_response(request)
     return await _handle_tunnel_request(tunnel_id, path, request)
 
 
